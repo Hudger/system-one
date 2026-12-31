@@ -1,15 +1,34 @@
 namespace system_one.native
 
-/// Largest request or response this transport carries. Images make requests big.
+/// Largest request or response body this transport carries. Images make requests big.
 const MAX_BYTES: u64 = 8_388_608
+/// Body plus curl's two trailer lines. A response over `MAX_BYTES` is refused
+/// after reading, so the limit names the body.
+const READ_MAX: u64 = MAX_BYTES + 65_536
+const MAX_URL: u64 = 8_192
+const MAX_HEADERS: u64 = 64
+const MAX_HEADER_NAME: u64 = 256
+const MAX_HEADER_VALUE: u64 = 8_192
+/// Replaced by the path of the file that holds the request body.
+const BODY_MARK: str = "SYSTEM_ONE_BODY_PATH"
 
 /// Sends calls with the system `curl` (7.83 or newer) and its TLS roots. The key
-/// goes to curl on stdin, never in process arguments. Proxies, redirects and
-/// curl configuration files are not used.
-pub layer Curl: system_one.Transport needs { std.sys.Process, std.sys.Clock } {
+/// goes to curl on stdin, never in process arguments or files. The body goes in
+/// a private temporary file, so its size doesn't run into curl's configuration
+/// line limits. Proxies, redirects and curl configuration files are not used.
+pub layer Curl: system_one.Transport needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     fn send(call: system_one.Call) -> system_one.Response fails { system_one.Error } {
         let input = config(call)?
-        read_output(run(input, call.timeout_ms)?)?
+        let file = std.fs_ops.TempFile.create("system-one-") catch { std.sys.IoError { .. } => fail system_one.Error.Transport { reason: "could not create a temporary request file" } }
+        let written = try file.write_all(std.bytes.of_str(call.body))
+        if written is .Err(_) {
+            std.fs_ops.TempFile.remove(move file)
+            fail system_one.Error.Transport { reason: "could not write the temporary request file" }
+        }
+        let complete = std.text.replace(input, BODY_MARK, escaped_path(file.path()))
+        let outcome = try run(complete, call.timeout_ms)
+        std.fs_ops.TempFile.remove(move file)
+        read_output(outcome?)?
     }
 
     fn pause(ms: u64) {
@@ -17,32 +36,65 @@ pub layer Curl: system_one.Transport needs { std.sys.Process, std.sys.Clock } {
     }
 }
 
-/// The curl configuration for one call.
+/// Escapes a path for a quoted curl configuration value. Temporary paths are
+/// plain; this only keeps an unusual temporary directory from breaking out.
+priv fn escaped_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    escape(mut out, path)
+    out.to_str() catch { std.Malformed { .. } => path.clone() }
+}
+
+/// The curl configuration for one call. The body is a file reference, so every
+/// line stays far below curl's 100 KiB limit, including on curl 7.83 to 8.1.
 priv fn config(call: system_one.Call) -> str fails { system_one.Error } {
     if call.body.len() > MAX_BYTES { fail system_one.Error.Invalid { reason: "request is over 8 MiB, this transport's limit" } }
+    if call.timeout_ms == 0 { fail system_one.Error.Invalid { reason: "timeout_ms is zero" } }
+    if call.url.len() > MAX_URL { fail system_one.Error.Invalid { reason: "url is over $MAX_URL bytes" } }
+    if call.headers.len() > MAX_HEADERS { fail system_one.Error.Invalid { reason: "too many headers" } }
     let out = std.bytes.Bytes.new()
     out.push_str("silent\ngloboff\nnoproxy = \"*\"\nproto = \"=http,https\"\n")
     option(mut out, "request", "POST")
-    option(mut out, "url", single_line(call.url)?)
+    option(mut out, "url", single_line(call.url, "url")?)
     option(mut out, "max-time", seconds(call.timeout_ms))
     option(mut out, "write-out", "\\n%header{retry-after}\\n%{http_code}")
-    option(mut out, "data-raw", call.body)
+    option(mut out, "data-binary", "@${BODY_MARK}")
     for header in call.headers {
-        option(mut out, "header", "${single_line(header.name)?}: ${single_line(header.value)?}")
+        if header.name.len() > MAX_HEADER_NAME || header.value.len() > MAX_HEADER_VALUE || !token(header.name) {
+            fail system_one.Error.Invalid { reason: "header name or value is malformed or too long" }
+        }
+        option(mut out, "header", "${header.name}: ${single_line(header.value, "header value")?}")
     }
     out.to_str() catch { std.Malformed { .. } => fail system_one.Error.Invalid { reason: "request is not valid UTF-8" } }
 }
 
-priv fn single_line(value: str) -> str fails { system_one.Error } {
+priv fn single_line(value: str, what: str) -> str fails { system_one.Error } {
     for i in 0..value.len() {
-        if value.byte(i) < 32 { fail system_one.Error.Invalid { reason: "url or header has control characters" } }
+        let b = value.byte(i)
+        if b < 32 || b == 127 { fail system_one.Error.Invalid { reason: "${what} has control characters" } }
     }
     value.clone()
+}
+
+/// HTTP header names: ASCII letters, digits and the usual punctuation. Names
+/// starting with `@` or holding `:` are refused, so curl can't read a file
+/// or add extra headers from a direct `Call`.
+priv fn token(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b < 128 && "!#$%&'*+-.^_`|~".contains(name[i..i + 1])) { return false }
+    }
+    true
 }
 
 priv fn option(mut out: std.bytes.Bytes, name: str, value: str) {
     out.push_str(name)
     out.push_str(" = \"")
+    escape(mut out, value)
+    out.push_str("\"\n")
+}
+
+priv fn escape(mut out: std.bytes.Bytes, value: str) {
     for i in 0..value.len() {
         let b = value.byte(i)
         if b == '"' || b == '\\' { out.push_byte('\\') }
@@ -51,10 +103,12 @@ priv fn option(mut out: std.bytes.Bytes, name: str, value: str) {
         else if b == '\t' { out.push_str("\\t") }
         else { out.push_byte(b) }
     }
-    out.push_str("\"\n")
 }
 
+/// curl 7.83 to 8.1 time out at once on a fractional second below one, so
+/// shorter limits are rounded up to one second.
 priv fn seconds(ms: u64) -> str {
+    if ms < 1000 { return "1" }
     let fraction = ms % 1000
     let pad = if fraction >= 100 { "" } else if fraction >= 10 { "0" } else { "00" }
     "${ms / 1000}.${pad}${fraction}"
@@ -83,7 +137,7 @@ priv fn run(input: str, timeout_ms: u64) -> std.bytes.Bytes needs { std.sys.Proc
             if e.kind is .TimedOut { fail system_one.Error.Timeout }
             fail system_one.Error.Transport { reason: "could not read from curl" }
         }
-        if output.len() > MAX_BYTES {
+        if output.len() > READ_MAX {
             child.abort()
             fail system_one.Error.BadReply { reason: "response is over 8 MiB" }
         }
@@ -112,11 +166,20 @@ priv fn read_output(output: std.bytes.Bytes) -> system_one.Response fails { syst
     let code_at = after_newline(text, text.len())?
     let delay_at = after_newline(text, code_at - 1)?
     let status = std.num.parse_u64(text[code_at..]) catch { _ => fail system_one.Error.Transport { reason: "curl reported no status" } }
-    // An HTTP date or an absent header leaves the delay to the caller's backoff.
-    let retry_after_ms: Option<u64> = try {
-        .Some(std.num.min(std.num.parse_u64(text[delay_at..code_at - 1].trim())?, 86_400) * 1000)
-    } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
-    system_one.Response { status, body: text[0..delay_at - 1].clone(), retry_after_ms }
+    let body = text[0..delay_at - 1].clone()
+    if body.len() > MAX_BYTES { fail system_one.Error.BadReply { reason: "response is over 8 MiB" } }
+    let retry_after = parse_retry_after(text[delay_at..code_at - 1])
+    system_one.Response { status, body, retry_after }
+}
+
+/// `Retry-After` as seconds. An HTTP date or a number too large to read is
+/// `.Unreadable`: the caller then stops instead of retrying sooner than asked.
+priv fn parse_retry_after(raw: str) -> system_one.RetryAfter {
+    let value = raw.trim()
+    if value.is_empty() { return .Unset }
+    if value.len() > 18 { return .Unreadable }
+    let seconds = std.num.parse_u64(value) catch { std.Overflow { .. } | std.Malformed { .. } => return .Unreadable }
+    .DelayMs(std.num.min(seconds, 86_400) * 1000)
 }
 
 /// The index after the last newline before `end`.

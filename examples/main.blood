@@ -48,7 +48,10 @@ priv fn triage(message: str) needs { std.sys.Env, system_one.Transport, std.sys.
     let team = reply.choice("team")?
     print_line("model    ${reply.model}")?
     print_line("refund   ${reply.noul("refund")?}")?
-    print_line("team     ${team.choice} ${team.probability(team.choice) ?? 0.0}")?
+    match team.probability(team.choice) {
+        .Some(p) => print_line("team     ${team.choice} $p")?,
+        .None => print_line("team     ${team.choice} (no probability)")?,
+    }
     print_line("urgency  ${reply.score("urgency")?.score}")?
     print_usage(reply)?
 }

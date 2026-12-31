@@ -49,11 +49,12 @@ In your package, with access to this private repository:
 
 ```sh
 blood pkg add github:Hudger/system-one@<commit> --path core --name system_one
-blood pkg add github:Hudger/system-one@<commit> --path native --name system_one.native --caps .Process,.Clock,.Env
+blood pkg add github:Hudger/system-one@<commit> --path native --name system_one.native --caps .Process,.Clock,.Env,.Fs
 ```
 
 `system_one` needs no capabilities. `system_one.native` runs `curl`, sleeps
-between retries and reads its `SYSTEM_ONE_*` variables. Your package's `caps`
+between retries, writes the request body to a temporary file and reads its
+`SYSTEM_ONE_*` variables. Your package's `caps`
 must include what you grant it.
 
 ## Endpoints
@@ -66,7 +67,7 @@ must include what you grant it.
 | `system_one.Client { url, model }` | yours, the complete URL | yours |
 
 A client also has `key`, `headers` (a name there replaces the default),
-`timeout_ms` (10 s per attempt), `attempts` (3) and `allow_http`. URLs must be
+`timeout_ms` (10 s per attempt; at least 1 s in effect), `attempts` (3) and `allow_http`. URLs must be
 HTTPS, or HTTP to loopback, unless `allow_http` is set for a private server you
 trust.
 
@@ -137,8 +138,11 @@ Nothing that goes wrong turns into an answer. Every failure is a
 | `BadReply` | The response doesn't fit the questions, such as a probability of 1.5. |
 | `Unanswered` | This one question is `Missing`, `Refused` or read as the `WrongType`. |
 
-`decide` retries 429, 502, 503 and 529 with backoff, honoring `Retry-After` up
-to 10 seconds. It never retries a timeout.
+`decide` retries 429, 502, 503 and 529 with backoff. A numeric `Retry-After` of
+at most 10 seconds is honored. A longer delay, an HTTP date or an unreadable
+value stops retries and returns the status. A timeout is never retried. Endpoint
+error text has control characters replaced, and `decide` removes your key from
+it.
 
 ## Your own HTTP
 
@@ -156,9 +160,11 @@ let reply = request.parse(system_one.Response { status, body })?
 
 `Call` contains your key. Don't log it or send it to a browser.
 
-The curl transport passes the key on stdin rather than in process arguments,
-ignores proxy settings and `.curlrc`, follows no redirects, and carries at most
-8 MiB each way.
+The curl transport passes the key to curl on stdin, never through process
+arguments or files. The request body goes in a private (0600) temporary file
+that is removed after the call; this keeps large bodies clear of curl's
+configuration line limit on curl 7.83 to 8.1. It ignores proxy settings and
+`.curlrc`, follows no redirects, and carries at most 8 MiB each way.
 
 ## Try it
 

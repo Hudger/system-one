@@ -76,6 +76,37 @@ test('sends one authenticated request and prints the typed answers', async () =>
   assert.deepEqual(Object.keys(sent.questions), ['refund', 'team', 'urgency'])
 })
 
+test('sends a body far larger than curl 7.x and 8.1 allow on a config line, and removes its temporary file', async () => {
+  const images = mkdtempSync(join(tmpdir(), 'system-one-img-'))
+  const scratch = mkdtempSync(join(tmpdir(), 'system-one-tmp-'))
+  const image = join(images, 'leaf.png')
+  writeFileSync(image, Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(80 * 1024, 0x61)]))
+  const server = await serve(response => reply(response, 200, { model: 'm', answers: { visible: { type: 'noul', noul: 0.5 } } }))
+  try {
+    const result = await run({ SYSTEM_ONE_URL: server.url, TMPDIR: scratch }, ['--image', image, 'a leaf'])
+    assert.equal(result.code, 0, result.stderr)
+    assert.ok(server.hits[0].body.length > 100_000)
+    const sent = JSON.parse(server.hits[0].body)
+    assert.equal(sent.assets.photo.data_base64.length, Math.ceil(80 * 1024 + 4) / 3 * 4 | 0)
+    assert.deepEqual(readdirSync(scratch), [])
+  } finally {
+    await server.close()
+    rmSync(images, { recursive: true })
+    rmSync(scratch, { recursive: true })
+  }
+})
+
+test('does not retry when Retry-After is an HTTP date', async () => {
+  const server = await serve(response =>
+    reply(response, 429, { error: { message: 'slow down' } }, { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' }))
+  const result = await run({ SYSTEM_ONE_URL: server.url })
+  await server.close()
+
+  assert.equal(result.code, 1)
+  assert.equal(result.stderr, 'demo: endpoint returned 429: slow down\n')
+  assert.equal(server.hits.length, 1)
+})
+
 test('keeps the key out of every process argument', { skip: process.platform !== 'linux' }, async () => {
   const key = 'argv-canary-8c1f'
   let exposed = null
@@ -132,14 +163,17 @@ test('does not follow a redirect', async () => {
   assert.equal(server.hits.length, 1)
 })
 
-test('times out once without retrying', async () => {
+test('times out once without retrying and removes its temporary file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'system-one-'))
   const server = await serve(() => {})
-  const result = await run({ SYSTEM_ONE_URL: server.url, SYSTEM_ONE_TIMEOUT_MS: '400' })
+  const result = await run({ SYSTEM_ONE_URL: server.url, SYSTEM_ONE_TIMEOUT_MS: '400', TMPDIR: dir })
   await server.close()
 
   assert.equal(result.code, 1)
   assert.equal(result.stderr, 'demo: timed out waiting for the endpoint\n')
   assert.equal(server.hits.length, 1)
+  assert.deepEqual(readdirSync(dir), [])
+  rmSync(dir, { recursive: true })
 })
 
 test('names a refused connection', async () => {

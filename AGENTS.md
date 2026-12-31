@@ -14,8 +14,10 @@ product capability of its own, so products define their MCP tools where they use
   `Request.raw`, `Request.field`, `Client.headers` and `Reply.raw`.
 - Keys never appear in errors, process arguments, fixtures or logs.
 
-- `native/` is the only transport here. It gives curl the key on stdin, clears
-  the environment, and follows no proxy or redirect. Keep it that way.
+- `native/` is the only transport here. It gives curl the key on stdin, sends
+  the body through a private temporary file, clears the environment, and follows
+  no proxy or redirect. Keep it that way. The body file keeps request lines under
+  curl 7.83 to 8.1's 100 KiB config line limit; don't inline it.
 
 ## From this root
 

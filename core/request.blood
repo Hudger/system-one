@@ -127,7 +127,9 @@ priv fn encode_request(r: Request, model: str) -> str fails { Error } {
     w.finish()
 }
 
-priv fn validate(r: Request) fails { Error } {
+/// Checks that the request can be sent: questions are named and unique, choices
+/// have unique labels and scores have levels. [[system_one.Request.parse]] calls it too.
+pub fn validate(r: Request) fails { Error } {
     if r.questions.is_empty() { fail .Invalid { reason: "no questions" } }
     let names: Set<str> = Set.new()
     for q in r.questions {

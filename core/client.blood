@@ -42,26 +42,54 @@ pub fn Client.prepare(c: Client, request: Request) -> Call fails { Error } {
     let url = checked_url(c)?
     if c.model.trim().is_empty() { fail .Invalid { reason: "model is empty" } }
     if c.timeout_ms == 0 { fail .Invalid { reason: "timeout_ms is zero" } }
+    if c.attempts == 0 { fail .Invalid { reason: "attempts is zero" } }
     let body = encode_request(request, c.model)?
     let headers = request_headers(c, !request.images.is_empty())?
     Call { url, headers, body, timeout_ms: c.timeout_ms }
 }
 
-/// Asks every question in one call and returns the typed answers. Retries only
-/// when the endpoint says it didn't take the request; never after a timeout.
+/// Asks every question in one call and returns the typed answers. Retries 429,
+/// 502, 503 and 529 with backoff while the wait is at most 10 seconds. A
+/// longer, unreadable or missing wait not worth keeping: see `wait_ms`. Never
+/// retries a timeout. Your key is removed from error messages.
 pub fn Client.decide(c: Client, request: Request) -> Reply needs { Transport } fails { Error } {
     let call = c.prepare(request)?
     loop (attempt: u64 = 1) {
         let response = Transport.send(call)?
-        if attempt < c.attempts && retryable(response.status) {
-            let wait = response.retry_after_ms ?? backoff_ms(attempt)
-            if wait <= MAX_PAUSE_MS {
-                Transport.pause(wait)
-                continue(attempt + 1)
-            }
+        if attempt < c.attempts && retryable(response.status) && wait_ms(response, attempt) is .Some(ms) {
+            Transport.pause(ms)
+            continue(attempt + 1)
         }
-        break request.parse(response)?
+        let reply = try request.parse(response)
+        break redacted(move reply, c.key)?
     }
+}
+
+/// How long to wait before trying again, or `.None` to stop.
+priv fn wait_ms(response: Response, attempt: u64) -> Option<u64> {
+    let ms = match response.retry_after {
+        .Unset => backoff_ms(attempt),
+        .DelayMs(ms) => ms,
+        .Unreadable => return .None,
+    }
+    if ms <= MAX_PAUSE_MS { .Some(ms) } else { .None }
+}
+
+/// Removes the client key from messages that came from the endpoint.
+priv fn redacted(move reply: Result<Reply, Error>, key: str) -> Result<Reply, Error> {
+    match move reply {
+        .Ok(value) => .Ok(value),
+        .Err(e) => .Err(match move e {
+            .Status { status, message, retry_after_ms } => Error.Status { status, message: hide(message, key), retry_after_ms },
+            .BadReply { reason } => Error.BadReply { reason: hide(reason, key) },
+            other => other,
+        }),
+    }
+}
+
+priv fn hide(text: str, key: str) -> str {
+    if key.is_empty() || !text.contains(key) { return text.clone() }
+    std.text.replace(text, key, "[key]")
 }
 
 /// The probability that the answer to one yes/no question is yes.
