@@ -1,6 +1,6 @@
 # system-one
 
-Follow [Hudger's workspace guide](../AGENTS.md) in a Hudger checkout. This is a
+In a Hudger workspace, also follow the parent `AGENTS.md`. This is a
 library for calling System One decision models, not a service: it has no
 product capability of its own, so products define their MCP tools where they use it.
 
@@ -12,8 +12,7 @@ product capability of its own, so products define their MCP tools where they use
   default probabilities.
 - Type only what the compatible endpoints share. Vendor extras go through
   `Request.raw`, `Request.field`, `Client.headers` and `Reply.raw`.
-- Keys never appear in errors, process arguments, fixtures or logs.
-
+- Real keys never appear in errors, process arguments, fixtures or logs.
 - `native/` is the only transport here. It gives curl the key on stdin, sends
   the body through a private temporary file, clears the environment, and follows
   no proxy or redirect. Keep it that way. The body file keeps request lines under
@@ -26,7 +25,7 @@ Use Blood 0.0.26, Clang 16+, curl 7.83+ and Node 24+. Run `blood check`,
 `mkdir -p target && blood build example.main --dev -o target/demo` before
 `node --test tests/curl.test.mjs`, which tests the binary on disk.
 
-Wire or image changes also need a live run of the demo (see the README). Unit
+Wire or image handling changes also need a live run of the [demo](README.md#run-the-example). Unit
 tests can't catch an endpoint that silently ignores an image.
 
 Check the wire shape against current
