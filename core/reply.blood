@@ -1,0 +1,125 @@
+namespace system_one
+
+/// Token counts, and the charge in the endpoint's currency when it reports one.
+@derive(Copy, std.Eq, std.Show)
+pub struct Usage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cost: Option<f64>
+}
+
+/// The picked option of a `choice` question.
+@derive(std.Eq, std.Show)
+pub struct Choice {
+    pub choice: str
+    /// Probability per label, as sent. Empty if the endpoint sent none.
+    pub probabilities: Vec<(str, f64)>
+    /// How concentrated the probabilities are, not whether the pick is right.
+    pub confidence: Option<f64>
+}
+
+pub fn Choice.probability(c: Choice, label: str) -> Option<f64> {
+    for p in c.probabilities {
+        if p.0 == label { return .Some(p.1) }
+    }
+    .None
+}
+
+/// Where a rating fell on the levels of a `score` question.
+@derive(std.Eq, std.Show)
+pub struct Score {
+    /// Probability-weighted level, so it can fall between two.
+    pub score: f64
+    /// Probability per level, as sent. Empty if the endpoint sent none.
+    pub probabilities: Vec<(u64, f64)>
+    pub confidence: Option<f64>
+}
+
+pub fn Score.probability(s: Score, level: u64) -> Option<f64> {
+    for p in s.probabilities {
+        if p.0 == level { return .Some(p.1) }
+    }
+    .None
+}
+
+/// A located region, as fractions of the image from its top left.
+@derive(Copy, std.Eq, std.Show)
+pub struct Area {
+    pub top: f64
+    pub bottom: f64
+    pub left: f64
+    pub right: f64
+    pub confidence: Option<f64>
+}
+
+priv enum Answer {
+    Noul(f64)
+    Choice(Choice)
+    Score(Score)
+    Box(Option<Area>)
+    Refused
+    Other
+}
+
+priv struct Entry {
+    name: str
+    answer: Answer
+    json: str
+}
+
+/// The answers to one request.
+pub struct Reply {
+    /// The model that answered. It can differ from the alias you asked for.
+    pub model: str
+    pub id: Option<str>
+    /// `.None` means unknown, not free.
+    pub usage: Option<Usage>
+    /// The response body as received, for logs and endpoint-specific extras.
+    pub body: str
+    priv answers: Vec<Entry>
+}
+
+/// The probability that the answer is yes.
+pub fn Reply.noul(r: Reply, name: str) -> f64 fails { Error } {
+    let entry = r.entry(name)?
+    let .Noul(p) = r.answers[entry].answer else { fail unreadable(name, r.answers[entry].answer) }
+    p
+}
+
+pub fn Reply.choice(r: Reply, name: str) -> Choice fails { Error } {
+    let entry = r.entry(name)?
+    let .Choice(choice) = r.answers[entry].answer else { fail unreadable(name, r.answers[entry].answer) }
+    choice.clone()
+}
+
+pub fn Reply.score(r: Reply, name: str) -> Score fails { Error } {
+    let entry = r.entry(name)?
+    let .Score(score) = r.answers[entry].answer else { fail unreadable(name, r.answers[entry].answer) }
+    score.clone()
+}
+
+/// `.None` when the model says nothing matches.
+pub fn Reply.box(r: Reply, name: str) -> Option<Area> fails { Error } {
+    let entry = r.entry(name)?
+    let .Box(area) = r.answers[entry].answer else { fail unreadable(name, r.answers[entry].answer) }
+    area
+}
+
+/// One answer as JSON, for kinds without a reader above.
+pub fn Reply.raw(r: Reply, name: str) -> str fails { Error } {
+    let entry = r.entry(name)?
+    if r.answers[entry].answer is .Refused { fail unreadable(name, r.answers[entry].answer) }
+    r.answers[entry].json.clone()
+}
+
+priv fn Reply.entry(r: Reply, name: str) -> u64 fails { Error } {
+    for i in 0..r.answers.len() {
+        if r.answers[i].name == name { return i }
+    }
+    fail .Unanswered { question: name.clone(), gap: .Missing }
+}
+
+priv fn unreadable(name: str, answer: Answer) -> Error {
+    let gap = if answer is .Refused { Gap.Refused } else { Gap.WrongType }
+    .Unanswered { question: name.clone(), gap }
+}

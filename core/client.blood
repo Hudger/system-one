@@ -1,0 +1,151 @@
+namespace system_one
+
+const MAX_PAUSE_MS: u64 = 10_000
+
+/// Where and how to reach a System One endpoint. Any server that speaks the
+/// same request shape works: set its complete URL.
+pub struct Client {
+    /// The complete URL, route included, such as `https://host/v1/systemone`.
+    pub url: str
+    /// Model ID. Pin a version when your code depends on thresholds.
+    pub model: str
+    /// Sent as `Authorization: Bearer <key>` when not empty.
+    pub key: str = ""
+    /// Extra headers. A name here replaces the default of the same name.
+    pub headers: Vec<Header> = []
+    /// Limit for one attempt.
+    pub timeout_ms: u64 = 10_000
+    /// Total tries when the endpoint says to try again: 429, 502, 503, 529.
+    pub attempts: u64 = 3
+    /// Allow plain HTTP beyond loopback. The key then travels unencrypted.
+    pub allow_http: bool = false
+}
+
+/// TypeSafe's API, which serves Jev.
+pub fn Client.typesafe(key: str, model: str) -> Client {
+    Client { url: "https://api.typesafe.ai/v1/systemone", model: model.clone(), key: key.clone() }
+}
+
+/// OpenRouter's Decisions API, which serves many vendors' models.
+pub fn Client.openrouter(key: str, model: str) -> Client {
+    Client { url: "https://openrouter.ai/api/v1/decisions", model: model.clone(), key: key.clone() }
+}
+
+/// Liquid's API, which serves the d1 models.
+pub fn Client.liquid(key: str, model: str) -> Client {
+    Client { url: "https://api.liquid.ai/decisions/v1/systemone", model: model.clone(), key: key.clone() }
+}
+
+/// Builds the HTTP call without sending it. Pass the response to
+/// [[system_one.Request.parse]].
+pub fn Client.prepare(c: Client, request: Request) -> Call fails { Error } {
+    let url = checked_url(c)?
+    if c.model.trim().is_empty() { fail .Invalid { reason: "model is empty" } }
+    if c.timeout_ms == 0 { fail .Invalid { reason: "timeout_ms is zero" } }
+    let body = encode_request(request, c.model)?
+    let headers = request_headers(c, !request.images.is_empty())?
+    Call { url, headers, body, timeout_ms: c.timeout_ms }
+}
+
+/// Asks every question in one call and returns the typed answers. Retries only
+/// when the endpoint says it didn't take the request; never after a timeout.
+pub fn Client.decide(c: Client, request: Request) -> Reply needs { Transport } fails { Error } {
+    let call = c.prepare(request)?
+    loop (attempt: u64 = 1) {
+        let response = Transport.send(call)?
+        if attempt < c.attempts && retryable(response.status) {
+            let wait = response.retry_after_ms ?? backoff_ms(attempt)
+            if wait <= MAX_PAUSE_MS {
+                Transport.pause(wait)
+                continue(attempt + 1)
+            }
+        }
+        break request.parse(response)?
+    }
+}
+
+/// The probability that the answer to one yes/no question is yes.
+pub fn Client.noul<S: std.Json>(c: Client, state: S, instructions: str) -> f64 needs { Transport } fails { Error } {
+    c.decide(Request.new(state).noul("answer", instructions))?.noul("answer")?
+}
+
+/// Picks one of `options`, given as `(label, description)`.
+pub fn Client.choice<S: std.Json>(c: Client, state: S, instructions: str, options: Vec<(str, str)>) -> Choice needs { Transport } fails { Error } {
+    let request = Request.new(state).choice("answer", instructions, options)
+    c.decide(request)?.choice("answer")?
+}
+
+/// Rates `state` on `levels`, ordered from 0 upward.
+pub fn Client.score<S: std.Json>(c: Client, state: S, instructions: str, levels: Vec<str>) -> Score needs { Transport } fails { Error } {
+    let request = Request.new(state).score("answer", instructions, levels)
+    c.decide(request)?.score("answer")?
+}
+
+/// Statuses that mean the request wasn't processed.
+priv fn retryable(status: u64) -> bool {
+    status == 429 || status == 502 || status == 503 || status == 529
+}
+
+priv fn backoff_ms(attempt: u64) -> u64 {
+    if attempt >= 5 { 4000 } else { 250 << (attempt - 1) }
+}
+
+priv fn checked_url(c: Client) -> str fails { Error } {
+    let url = std.url.parse(c.url) catch { std.Malformed { .. } => fail .Invalid { reason: "url is not a valid absolute URL" } }
+    if !url.userinfo.is_empty() || url.fragment.is_some() {
+        fail .Invalid { reason: "url can't carry credentials or a fragment" }
+    }
+    let loopback = url.host == "localhost" || url.host == "127.0.0.1" || url.host == "[::1]"
+    if url.scheme != "https" && !(url.scheme == "http" && (loopback || c.allow_http)) {
+        fail .Invalid { reason: "url must be https, or http to loopback (see allow_http)" }
+    }
+    url.text.clone()
+}
+
+priv fn request_headers(c: Client, images: bool) -> Vec<Header> fails { Error } {
+    if !plain(c.key) { fail .Invalid { reason: "key has control characters" } }
+    let defaults: Vec<Header> = [
+        Header { name: "Content-Type", value: "application/json" },
+        Header { name: "Accept", value: "application/json" },
+    ]
+    if !c.key.is_empty() {
+        defaults.push(Header { name: "Authorization", value: "Bearer ${c.key}" })
+    }
+    // TypeSafe refuses images without this opt-in. Other endpoints ignore it.
+    if images {
+        defaults.push(Header { name: "TypeSafe-Danger-Zone-Images", value: "true" })
+    }
+    let headers: Vec<Header> = []
+    for h in defaults {
+        if !has_header(c.headers, h.name) { headers.push(Header { name: h.name.clone(), value: h.value.clone() }) }
+    }
+    for h in c.headers {
+        if !token(h.name) || !plain(h.value) { fail .Invalid { reason: "header name or value is malformed" } }
+        headers.push(Header { name: h.name.clone(), value: h.value.clone() })
+    }
+    headers
+}
+
+priv fn has_header(headers: Vec<Header>, name: str) -> bool {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return true }
+    }
+    false
+}
+
+priv fn plain(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b < 128 && "!#$%&'*+-.^_`|~".contains(s[i..i + 1])) { return false }
+    }
+    true
+}

@@ -1,0 +1,220 @@
+namespace system_one
+
+@derive(std.Json)
+priv struct Ticket {
+    subject: str
+    body: str
+}
+
+priv fn jev() -> Client { Client.typesafe("secret-key", "jev-1.14.0") }
+
+priv fn triage() -> Request {
+    Request.new(Ticket { subject: "Charged twice", body: "Please refund." })
+        .noul("refund", "Is a refund requested?", yes: "Asks for money back")
+        .choice("team", "Which team?", [("billing", "Charges and refunds"), ("technical", "")])
+        .score("urgency", "How urgent?", ["Can wait", "This week", "Today"])
+}
+
+priv fn ok(body: str) -> Response { Response { status: 200, body: body.clone() } }
+
+priv const ANSWERED: str = r#"{"model":"jev-1.14.0","id":"gen-1","answers":{
+"refund":{"type":"noul","noul":0.98},
+"team":{"type":"choice","choice":"billing","probabilities":{"billing":0.9,"technical":0.1},"confidence":0.8},
+"urgency":{"type":"score","score":1.2,"legend":{"0":"Can wait"},"probabilities":{"0":0.1,"1":0.6,"2":0.3},"confidence":0.5}},
+"usage":{"input_tokens":120,"output_tokens":12,"cost":0.00001}}"#
+
+test "a request encodes to the System One shape" {
+    let call = jev().prepare(triage())?
+    assert call.url == "https://api.typesafe.ai/v1/systemone"
+    assert call.timeout_ms == 10_000
+    assert call.body == r#"{"model":"jev-1.14.0","state":{"subject":"Charged twice","body":"Please refund."},"questions":{"refund":{"type":"noul","instructions":"Is a refund requested?","criteria":{"true":"Asks for money back"}},"team":{"type":"choice","instructions":"Which team?","criteria":{"billing":"Charges and refunds","technical":null}},"urgency":{"type":"score","instructions":"How urgent?","criteria":["Can wait","This week","Today"]}}}"#
+    assert call.headers.len() == 3
+    assert call.headers[2].name == "Authorization" && call.headers[2].value == "Bearer secret-key"
+}
+
+test "images, raw questions and extra fields reach the body" {
+    let request = Request.new("see photo")
+        .box("leaf", "The damaged leaf")
+        .raw("tags", r#"{"type":"multi_choice","instructions":"Which apply?","criteria":{"a":null}}"#)
+        .image("photo", .Png, std.bytes.of_str("hi"))
+        .field("provider", r#"{"only":["TypeSafe"]}"#)
+    let call = jev().prepare(request)?
+    assert call.body == r#"{"model":"jev-1.14.0","state":"see photo","questions":{"leaf":{"type":"box","instructions":"The damaged leaf"},"tags":{"type":"multi_choice","instructions":"Which apply?","criteria":{"a":null}}},"assets":{"photo":{"type":"image","format":"png","data_base64":"aGk="}},"provider":{"only":["TypeSafe"]}}"#
+    assert has_header(call.headers, "typesafe-danger-zone-images")
+}
+
+test "a keyless client sends no authorization and its headers replace defaults" {
+    let client = Client {
+        url: "http://127.0.0.1:8080/v1/systemone",
+        model: "local",
+        headers: [Header { name: "content-type", value: "application/json; charset=utf-8" }],
+    }
+    let call = client.prepare(Request.new("x").noul("a", "b"))?
+    assert !has_header(call.headers, "authorization")
+    assert call.headers.len() == 2 && call.headers[1].value == "application/json; charset=utf-8"
+}
+
+test "unsendable clients and requests are refused before anything leaves" {
+    let request = Request.new("x").noul("a", "b")
+    for url in ["http://example.com/v1", "ftp://example.com", "https://user:pass@example.com", "https://example.com/#f", "not a url", "http://localhost.example.com/"] {
+        let client = Client { url: url.clone(), model: "m" }
+        assert (try client.prepare(request)) is .Err(.Invalid { .. })
+    }
+    let plain_http = Client { url: "http://model.internal/v1", model: "m", allow_http: true }
+    assert plain_http.prepare(request)?.url == "http://model.internal/v1"
+
+    let injected = Client { url: "https://example.com", model: "m", key: "k\r\nX-Other: 1" }
+    assert (try injected.prepare(request)) is .Err(.Invalid { .. })
+    let bad_header = Client { url: "https://example.com", model: "m", headers: [Header { name: "X: y", value: "z" }] }
+    assert (try bad_header.prepare(request)) is .Err(.Invalid { .. })
+    assert (try Client { url: "https://example.com", model: " " }.prepare(request)) is .Err(.Invalid { .. })
+
+    let c = jev()
+    assert (try c.prepare(Request.new("x"))) is .Err(.Invalid { .. })
+    assert (try c.prepare(Request.new("x").noul("a", "b").noul("a", "c"))) is .Err(.Invalid { .. })
+    assert (try c.prepare(Request.new("x").choice("a", "b", []))) is .Err(.Invalid { .. })
+    assert (try c.prepare(Request.new("x").choice("a", "b", [("o", ""), ("o", "")]))) is .Err(.Invalid { .. })
+    assert (try c.prepare(Request.new("x").score("a", "b", []))) is .Err(.Invalid { .. })
+    assert (try c.prepare(Request.new("x").raw("a", "[1]"))) is .Err(.Invalid { .. })
+    assert (try c.prepare(Request.new("x").raw("a", r#"{"type":"noul"},"b":{}"#))) is .Err(.Invalid { .. })
+    assert (try c.prepare(request.field("model", r#""other""#))) is .Err(.Invalid { .. })
+    let smuggled = Request.new("x").noul("a", "b").field("user", r#""u","model":"other""#)
+    assert (try c.prepare(smuggled)) is .Err(.Invalid { .. })
+}
+
+test "typed answers, metadata and usage" {
+    let reply = triage().parse(ok(ANSWERED))?
+    assert reply.model == "jev-1.14.0" && reply.id == .Some("gen-1")
+    assert reply.noul("refund")? == 0.98
+    let team = reply.choice("team")?
+    assert team.choice == "billing" && team.confidence == .Some(0.8)
+    assert team.probability("technical") == .Some(0.1) && team.probability("sales") == .None
+    let urgency = reply.score("urgency")?
+    assert urgency.score == 1.2 && urgency.probability(1) == .Some(0.6)
+    assert reply.usage == .Some(Usage { input_tokens: 120, output_tokens: 12, cost: .Some(0.00001) })
+    assert reply.raw("refund")? == r#"{"type":"noul","noul":0.98}"#
+}
+
+test "an unusable answer never reads as no" {
+    let reply = triage().parse(ok(r#"{"answers":{"refund":{"type":"refusal"},"team":{"type":"choice","choice":"technical"}}}"#))?
+    assert (try reply.noul("refund")) is .Err(.Unanswered { gap: .Refused, .. })
+    assert (try reply.raw("refund")) is .Err(.Unanswered { gap: .Refused, .. })
+    assert (try reply.score("urgency")) is .Err(.Unanswered { gap: .Missing, .. })
+    assert (try reply.noul("team")) is .Err(.Unanswered { gap: .WrongType, .. })
+    assert (try reply.noul("never-asked")) is .Err(.Unanswered { gap: .Missing, .. })
+    let team = reply.choice("team")?
+    assert team.probabilities.is_empty() && team.confidence == .None
+    assert reply.model == "" && reply.usage == .None
+}
+
+test "answers that contradict their question are rejected" {
+    let request = triage()
+    let bodies = [
+        "not json",
+        "{}",
+        r#"{"answers":[]}"#,
+        r#"{"answers":{"refund":{"noul":0.5}}}"#,
+        r#"{"answers":{"refund":{"type":"choice","choice":"billing"}}}"#,
+        r#"{"answers":{"refund":{"type":"noul"}}}"#,
+        r#"{"answers":{"refund":{"type":"noul","noul":1.5}}}"#,
+        r#"{"answers":{"refund":{"type":"noul","noul":-0.1}}}"#,
+        r#"{"answers":{"refund":{"type":"noul","noul":"0.5"}}}"#,
+        r#"{"answers":{"team":{"type":"choice","choice":"sales"}}}"#,
+        r#"{"answers":{"team":{"type":"choice","choice":"billing","probabilities":{"sales":1}}}}"#,
+        r#"{"answers":{"team":{"type":"choice","choice":"billing","confidence":2}}}"#,
+        r#"{"answers":{"urgency":{"type":"score","score":2.5}}}"#,
+        r#"{"answers":{"urgency":{"type":"score","score":1,"probabilities":{"3":1}}}}"#,
+    ]
+    for body in bodies {
+        assert (try request.parse(ok(body))) is .Err(.BadReply { .. })
+    }
+}
+
+test "boxes, absent objects and unknown answer kinds" {
+    let request = Request.new("x")
+        .box("leaf", "leaf")
+        .box("bird", "bird")
+        .raw("tags", r#"{"type":"multi_choice"}"#)
+        .raw("asked", r#"{"type":"noul","instructions":"q"}"#)
+    let reply = request.parse(ok(r#"{"answers":{
+        "leaf":{"type":"box","box":{"top":0.2,"bottom":0.6,"left":0.1,"right":0.7},"confidence":null},
+        "bird":{"type":"box","found":false,"box":null},
+        "tags":{"type":"multi_choice","choices":["a"]},
+        "asked":{"type":"noul","noul":0.3}}}"#))?
+    assert reply.box("leaf")? == .Some(Area { top: 0.2, bottom: 0.6, left: 0.1, right: 0.7, confidence: .None })
+    assert reply.box("bird")? == .None
+    assert reply.raw("tags")? == r#"{"type":"multi_choice","choices":["a"]}"#
+    assert reply.noul("asked")? == 0.3
+}
+
+test "error statuses keep the endpoint's explanation in every shape" {
+    let request = Request.new("x").noul("a", "b")
+    let shapes = [
+        r#"{"error":{"message":"bad key","code":401}}"#,
+        r#"{"error":"bad key"}"#,
+        r#"{"detail":"bad key"}"#,
+        r#"{"message":"bad key"}"#,
+        "bad key",
+    ]
+    for body in shapes {
+        let failed = try request.parse(Response { status: 401, body: body.clone() })
+        assert failed is .Err(.Status { status: 401, message, .. }) && message == "bad key"
+    }
+    let long = std.text.join(["é" for _ in 0..600], "")
+    let failed = try request.parse(Response { status: 500, body: long })
+    assert failed is .Err(.Status { message, .. }) && message.len() <= 503
+    let shown = Error.Status { status: 429, message: "slow down", retry_after_ms: .None }
+    assert "$shown" == "endpoint returned 429: slow down"
+}
+
+/// Answers each attempt with the next status, repeating the last one. The reply
+/// body reports the pauses so far, which makes the backoff observable.
+priv layer Script(statuses: view Vec<u64>, retry_after: Option<u64>): Transport {
+    let sent: std.cell.Cell<u64> = std.cell.Cell.new(0)
+    let paused: std.cell.Cell<u64> = std.cell.Cell.new(0)
+
+    fn send(_call: Call) -> Response fails { Error } {
+        let n = sent.get()
+        sent.set(n + 1)
+        let status = statuses[std.num.min(n, statuses.len() - 1)]
+        let score = (n + 1).to_f64() / 10.0
+        let body = if status == 200 {
+            "{\"model\":\"sent ${n + 1} paused ${paused.get()}\",\"answers\":{\"a\":{\"type\":\"noul\",\"noul\":${score}},\"answer\":{\"type\":\"noul\",\"noul\":${score}}}}"
+        } else {
+            "attempt ${n + 1} paused ${paused.get()}"
+        }
+        Response { status, body, retry_after_ms: retry_after }
+    }
+
+    fn pause(ms: u64) { paused.set(paused.get() + ms) }
+}
+
+test "only refusals to process are retried, with backoff" {
+    let request = Request.new("x").noul("a", "b")
+    let busy: Vec<u64> = [429, 503, 200]
+    provide { Script(busy, .None) } {
+        assert jev().decide(request)?.model == "sent 3 paused 750"
+    }
+    let always: Vec<u64> = [529]
+    provide { Script(always, .Some(20)) } {
+        let failed = try jev().decide(request)
+        assert failed is .Err(.Status { status: 529, message, .. }) && message == "attempt 3 paused 40"
+    }
+    let rejected: Vec<u64> = [500, 200]
+    provide { Script(rejected, .None) } {
+        let failed = try jev().decide(request)
+        assert failed is .Err(.Status { status: 500, message, .. }) && message == "attempt 1 paused 0"
+    }
+    let patient: Vec<u64> = [429, 200]
+    provide { Script(patient, .Some(60_000)) } {
+        let failed = try jev().decide(request)
+        assert failed is .Err(.Status { status: 429, retry_after_ms: .Some(60_000), .. })
+    }
+}
+
+test "one-question shortcuts" {
+    let fine: Vec<u64> = [200]
+    provide { Script(fine, .None) } {
+        assert jev().noul("state", "Is it?")? == 0.1
+    }
+}

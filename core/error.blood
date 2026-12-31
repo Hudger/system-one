@@ -1,0 +1,66 @@
+namespace system_one
+
+/// Why a question has no answer to read.
+@derive(Copy, std.Eq, std.Show)
+pub enum Gap {
+    /// The reply has nothing under that name, or the name was never asked.
+    Missing,
+    /// The provider declined to answer it.
+    Refused,
+    /// The answer is a different kind from the reader used.
+    WrongType,
+}
+
+/// Every way a decision can fail. None of them is an answer.
+@derive(std.Eq)
+pub enum Error {
+    /// The client or request can't be sent. Nothing left the process.
+    Invalid { reason: str }
+    /// The endpoint couldn't be reached, or the connection broke.
+    Transport { reason: str }
+    /// No response in time. The endpoint may still have billed the call.
+    Timeout
+    /// A response outside 2xx.
+    Status { status: u64, message: str, retry_after_ms: Option<u64> }
+    /// A 2xx response that doesn't answer the request correctly.
+    BadReply { reason: str }
+    /// This question has no usable answer. Never read this as "no".
+    Unanswered { question: str, gap: Gap }
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) {
+        match e {
+            .Invalid { reason } => {
+                s.push("invalid request: ")
+                s.push(reason)
+            }
+            .Transport { reason } => {
+                s.push("transport failed: ")
+                s.push(reason)
+            }
+            .Timeout => s.push("timed out waiting for the endpoint"),
+            .Status { status, message, retry_after_ms: _ } => {
+                s.push("endpoint returned ")
+                std.text.push_u64(mut s, status)
+                s.push(": ")
+                s.push(message)
+            }
+            .BadReply { reason } => {
+                s.push("bad reply: ")
+                s.push(reason)
+            }
+            .Unanswered { question, gap } => {
+                s.push("question `")
+                s.push(question)
+                s.push(
+                    match gap {
+                        .Missing => "` has no answer",
+                        .Refused => "` was refused by the provider",
+                        .WrongType => "` has a different kind of answer",
+                    },
+                )
+            }
+        }
+    }
+}
