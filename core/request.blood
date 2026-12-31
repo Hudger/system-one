@@ -73,8 +73,9 @@ pub fn Request.box(move r: Request, name: str, instructions: str) -> Request {
     r
 }
 
-/// Attaches an image as an `assets` entry. The state or a question must mention
-/// `name`. TypeSafe and OpenRouter read this shape; see the README for others.
+/// Attaches an image as an `assets` entry, which TypeSafe and OpenRouter read.
+/// The image goes where its name is, so make the state a list with `name` as
+/// its own item: Liquid doesn't see it anywhere else.
 pub fn Request.image(move r: Request, name: str, format: ImageFormat, bytes: [u8]) -> Request {
     r.images.push(Image { name: name.clone(), format, base64: std.enc.base64_str(bytes, .Standard) })
     r

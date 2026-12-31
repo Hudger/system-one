@@ -1,0 +1,129 @@
+namespace system_one.native
+
+/// Largest request or response this transport carries. Images make requests big.
+const MAX_BYTES: u64 = 8_388_608
+
+/// Sends calls with the system `curl` (7.83 or newer) and its TLS roots. The key
+/// goes to curl on stdin, never in process arguments. Proxies, redirects and
+/// curl configuration files are not used.
+pub layer Curl: system_one.Transport needs { std.sys.Process, std.sys.Clock } {
+    fn send(call: system_one.Call) -> system_one.Response fails { system_one.Error } {
+        let input = config(call)?
+        read_output(run(input, call.timeout_ms)?)?
+    }
+
+    fn pause(ms: u64) {
+        std.sys.Clock.sleep(std.time.millis(std.num.min(ms, 3_600_000).to_i64()))
+    }
+}
+
+/// The curl configuration for one call.
+priv fn config(call: system_one.Call) -> str fails { system_one.Error } {
+    if call.body.len() > MAX_BYTES { fail system_one.Error.Invalid { reason: "request is over 8 MiB, this transport's limit" } }
+    let out = std.bytes.Bytes.new()
+    out.push_str("silent\ngloboff\nnoproxy = \"*\"\nproto = \"=http,https\"\n")
+    option(mut out, "request", "POST")
+    option(mut out, "url", single_line(call.url)?)
+    option(mut out, "max-time", seconds(call.timeout_ms))
+    option(mut out, "write-out", "\\n%header{retry-after}\\n%{http_code}")
+    option(mut out, "data-raw", call.body)
+    for header in call.headers {
+        option(mut out, "header", "${single_line(header.name)?}: ${single_line(header.value)?}")
+    }
+    out.to_str() catch { std.Malformed { .. } => fail system_one.Error.Invalid { reason: "request is not valid UTF-8" } }
+}
+
+priv fn single_line(value: str) -> str fails { system_one.Error } {
+    for i in 0..value.len() {
+        if value.byte(i) < 32 { fail system_one.Error.Invalid { reason: "url or header has control characters" } }
+    }
+    value.clone()
+}
+
+priv fn option(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(" = \"")
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '"' || b == '\\' { out.push_byte('\\') }
+        if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.push_str("\"\n")
+}
+
+priv fn seconds(ms: u64) -> str {
+    let fraction = ms % 1000
+    let pad = if fraction >= 100 { "" } else if fraction >= 10 { "0" } else { "00" }
+    "${ms / 1000}.${pad}${fraction}"
+}
+
+priv fn run(input: str, timeout_ms: u64) -> std.bytes.Bytes needs { std.sys.Process } fails { system_one.Error } {
+    let command = std.sys.command("curl")
+    command.args = ["-q", "--config", "-"]
+    // Drop proxy, CA override, TLS key logging and curl configuration variables.
+    command.env = .Some([])
+    command.stderr = .Null
+    // curl enforces the deadline; this only reaps a curl that doesn't.
+    command.timeout_ns = (std.num.min(timeout_ms, 3_600_000) + 5000) * 1_000_000
+    let child = std.sys.spawn_stdin(command) catch { std.sys.IoError { .. } => fail system_one.Error.Transport { reason: "could not start curl" } }
+    let written = try child.write_all(std.bytes.of_str(input))
+    if written is .Err(_) {
+        child.abort()
+        fail system_one.Error.Transport { reason: "could not write to curl" }
+    }
+    child.close_stdin()
+    let output = std.bytes.Bytes.new()
+    loop {
+        let read = try child.read_some(mut output)
+        if read is .Err(e) {
+            child.abort()
+            if e.kind is .TimedOut { fail system_one.Error.Timeout }
+            fail system_one.Error.Transport { reason: "could not read from curl" }
+        }
+        if output.len() > MAX_BYTES {
+            child.abort()
+            fail system_one.Error.BadReply { reason: "response is over 8 MiB" }
+        }
+        if read is .Ok(n) && n == 0 { break }
+    }
+    let exit = child.close_exit() catch { std.sys.IoError { .. } => fail system_one.Error.Transport { reason: "could not wait for curl" } }
+    let .Code { code } = exit else { fail system_one.Error.Transport { reason: "curl was killed" } }
+    if code == 28 { fail system_one.Error.Timeout }
+    if code != 0 { fail system_one.Error.Transport { reason: curl_failure(code) } }
+    output
+}
+
+priv fn curl_failure(code: u8) -> str {
+    match code {
+        6 => "could not resolve the host",
+        7 => "could not connect",
+        35 | 51 | 58 | 60 => "TLS failed",
+        52 => "the endpoint closed the connection without replying",
+        _ => "curl exited with $code",
+    }
+}
+
+/// Splits curl's output into the body and the two `write-out` lines after it.
+priv fn read_output(output: std.bytes.Bytes) -> system_one.Response fails { system_one.Error } {
+    let text = output.to_str() catch { std.Malformed { .. } => fail system_one.Error.BadReply { reason: "response is not UTF-8" } }
+    let code_at = after_newline(text, text.len())?
+    let delay_at = after_newline(text, code_at - 1)?
+    let status = std.num.parse_u64(text[code_at..]) catch { _ => fail system_one.Error.Transport { reason: "curl reported no status" } }
+    // An HTTP date or an absent header leaves the delay to the caller's backoff.
+    let retry_after_ms: Option<u64> = try {
+        .Some(std.num.min(std.num.parse_u64(text[delay_at..code_at - 1].trim())?, 86_400) * 1000)
+    } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+    system_one.Response { status, body: text[0..delay_at - 1].clone(), retry_after_ms }
+}
+
+/// The index after the last newline before `end`.
+priv fn after_newline(text: str, end: u64) -> u64 fails { system_one.Error } {
+    loop (i: u64 = end) {
+        if i == 0 { fail system_one.Error.Transport { reason: "curl output is incomplete" } }
+        if text.byte(i - 1) == '\n' { break i }
+        continue(i - 1)
+    }
+}

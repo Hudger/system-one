@@ -167,6 +167,7 @@ priv fn described(body: str) -> Option<str> {
         if text_field(error, "message") is .Some(message) { return .Some(message) }
     }
     if root.get_view("detail") is .Some(detail) {
+        if text_field(detail, "message") is .Some(message) { return .Some(message) }
         return .Some(detail.as_str() ?? detail.encode())
     }
     text_field(root, "message")

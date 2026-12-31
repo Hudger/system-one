@@ -153,6 +153,7 @@ test "error statuses keep the endpoint's explanation in every shape" {
         r#"{"error":{"message":"bad key","code":401}}"#,
         r#"{"error":"bad key"}"#,
         r#"{"detail":"bad key"}"#,
+        r#"{"detail":{"error_type":"authentication_error","message":"bad key"}}"#,
         r#"{"message":"bad key"}"#,
         "bad key",
     ]

@@ -1,0 +1,32 @@
+namespace system_one.native
+
+priv fn output(text: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    bytes
+}
+
+test "curl output splits into body, delay and status" {
+    let response = read_output(output("{\n\"a\": 1\n}\n7\n429"))?
+    assert response.status == 429 && response.body == "{\n\"a\": 1\n}"
+    assert response.retry_after_ms == .Some(7000)
+    let undated = read_output(output("\nWed, 21 Oct 2026 07:28:00 GMT\n503"))?
+    assert undated.body == "" && undated.retry_after_ms == .None
+    assert read_output(output("ok\n\n200"))?.body == "ok"
+    assert (try read_output(output("200"))) is .Err(.Transport { .. })
+}
+
+test "the configuration escapes values and refuses control characters" {
+    let call = system_one.Call {
+        url: "https://example.com/v1/systemone",
+        headers: [system_one.Header { name: "Authorization", value: "Bearer a\"b\\c" }],
+        body: "{\"a\":\n1}",
+        timeout_ms: 1_050,
+    }
+    let text = config(call)?
+    assert text.contains("header = \"Authorization: Bearer a\\\"b\\\\c\"")
+    assert text.contains("data-raw = \"{\\\"a\\\":\\n1}\"")
+    assert text.contains("max-time = \"1.050\"")
+    let split = system_one.Call { url: "https://example.com\noutput = \"x\"", headers: [], body: "", timeout_ms: 1 }
+    assert (try config(split)) is .Err(.Invalid { .. })
+}
