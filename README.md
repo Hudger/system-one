@@ -1,3 +1,10 @@
+<!-- readme:header:start -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/system-one-dark.webp">
+  <img src="docs/readme/system-one-light.webp" alt="System One: Typed probabilities from decision models." width="1280">
+</picture>
+<!-- readme:header:end -->
+
 # system-one
 
 Call [System One models](https://docs.typesafe.ai/concepts/system-one) such as Jev
