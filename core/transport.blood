@@ -1,0 +1,36 @@
+namespace system_one
+
+/// A name and value sent with a request.
+@derive(std.Eq)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// One HTTP POST, ready to send. It carries your key: don't log it.
+pub struct Call {
+    pub url: str
+    pub headers: Vec<Header>
+    pub body: str
+    /// Limit for this attempt.
+    pub timeout_ms: u64
+}
+
+/// What came back, whatever the status.
+pub struct Response {
+    pub status: u64
+    pub body: str
+    /// The `Retry-After` header, if it named a delay.
+    pub retry_after_ms: Option<u64> = .None
+}
+
+/// How a call reaches the endpoint. `system_one.native.Curl` is the native layer.
+/// A host with its own HTTP (a Worker, a browser, a test) writes its own, or
+/// skips this service and uses [[system_one.Client.prepare]] and
+/// [[system_one.Request.parse]].
+pub service Transport {
+    /// Performs one POST. Returns any HTTP response, including 4xx and 5xx.
+    fn send(call: Call) -> Response fails { Error };
+    /// Waits before a retry.
+    fn pause(ms: u64);
+}

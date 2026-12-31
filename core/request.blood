@@ -1,0 +1,216 @@
+namespace system_one
+
+/// What counts as yes and what counts as no. Both are optional.
+pub struct Criteria {
+    pub yes: str = ""
+    pub no: str = ""
+}
+
+@derive(Copy, std.Eq)
+pub enum ImageFormat { Png, Jpeg }
+
+priv struct Image {
+    name: str
+    format: ImageFormat
+    base64: str
+}
+
+priv enum Kind {
+    Noul { criteria: Criteria }
+    Choice { options: Vec<(str, str)> }
+    Score { levels: Vec<str> }
+    Box
+    Raw { json: str }
+}
+
+priv struct Question {
+    name: str
+    instructions: str
+    kind: Kind
+}
+
+/// One state and the questions to ask about it. Build it by chaining; problems
+/// are reported when it is sent.
+pub struct Request {
+    priv state: str
+    priv questions: Vec<Question> = []
+    priv images: Vec<Image> = []
+    priv fields: Vec<(str, str)> = []
+}
+
+/// Starts a request about `state`: text, or any value with `@derive(std.Json)`.
+/// Send only what the questions need.
+pub fn Request.new<S: std.Json>(state: S) -> Request {
+    Request { state: std.json.encode(state) }
+}
+
+/// A yes/no question, answered with the probability of yes.
+pub fn Request.noul(move r: Request, name: str, instructions: str, criteria: Criteria = .{}) -> Request {
+    let kind = Kind.Noul { criteria: Criteria { yes: criteria.yes.clone(), no: criteria.no.clone() } }
+    r.questions.push(Question { name: name.clone(), instructions: instructions.clone(), kind })
+    r
+}
+
+/// Picks one option, given as `(label, description)`. The labels reach the model,
+/// so make them descriptive. An empty description sends the label alone.
+pub fn Request.choice(move r: Request, name: str, instructions: str, options: Vec<(str, str)>) -> Request {
+    let kind = Kind.Choice { options: options.clone() }
+    r.questions.push(Question { name: name.clone(), instructions: instructions.clone(), kind })
+    r
+}
+
+/// A rating along `levels`. The first level scores 0.
+pub fn Request.score(move r: Request, name: str, instructions: str, levels: Vec<str>) -> Request {
+    let kind = Kind.Score { levels: levels.clone() }
+    r.questions.push(Question { name: name.clone(), instructions: instructions.clone(), kind })
+    r
+}
+
+/// Locates what `instructions` describes in an image. Ask a yes/no question
+/// about its presence too: some models always return a box.
+pub fn Request.box(move r: Request, name: str, instructions: str) -> Request {
+    r.questions.push(Question { name: name.clone(), instructions: instructions.clone(), kind: .Box })
+    r
+}
+
+/// Attaches an image as an `assets` entry. The state or a question must mention
+/// `name`. TypeSafe and OpenRouter read this shape; see the README for others.
+pub fn Request.image(move r: Request, name: str, format: ImageFormat, bytes: [u8]) -> Request {
+    r.images.push(Image { name: name.clone(), format, base64: std.enc.base64_str(bytes, .Standard) })
+    r
+}
+
+/// A question this library has no builder for, as its JSON object, such as
+/// `{"type":"multi_choice", ...}`. Read other answer kinds with [[system_one.Reply.raw]].
+pub fn Request.raw(move r: Request, name: str, json: str) -> Request {
+    r.questions.push(Question { name: name.clone(), instructions: "", kind: .Raw { json: json.clone() } })
+    r
+}
+
+/// Adds a top-level request field as JSON, for endpoint-specific options such as
+/// OpenRouter's `provider` routing.
+pub fn Request.field(move r: Request, name: str, json: str) -> Request {
+    r.fields.push((name.clone(), json.clone()))
+    r
+}
+
+priv fn encode_request(r: Request, model: str) -> str fails { Error } {
+    validate(r)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_raw("state", r.state) catch { std.json.Bad { .. } => fail .Invalid { reason: "state is not valid JSON" } }
+    w.key("questions")
+    w.begin_object()
+    for q in r.questions {
+        write_question(mut w, q)?
+    }
+    w.end_object()
+    if !r.images.is_empty() {
+        w.key("assets")
+        w.begin_object()
+        for image in r.images {
+            w.key(image.name)
+            w.begin_object()
+            w.field_str("type", "image")
+            w.field_str("format", match image.format { .Png => "png", .Jpeg => "jpeg" })
+            w.field_str("data_base64", image.base64)
+            w.end_object()
+        }
+        w.end_object()
+    }
+    for field in r.fields {
+        w.field_raw(field.0, field.1) catch { std.json.Bad { .. } => fail .Invalid { reason: "field `${field.0}` is not valid JSON" } }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn validate(r: Request) fails { Error } {
+    if r.questions.is_empty() { fail .Invalid { reason: "no questions" } }
+    let names: Set<str> = Set.new()
+    for q in r.questions {
+        if q.name.is_empty() { fail .Invalid { reason: "a question has no name" } }
+        if !names.insert(q.name.clone()) { fail .Invalid { reason: "question `${q.name}` is asked twice" } }
+        match q.kind {
+            .Choice { options } => {
+                if options.is_empty() { fail .Invalid { reason: "question `${q.name}` has no options" } }
+                let labels: Set<str> = Set.new()
+                for option in options {
+                    if option.0.is_empty() || !labels.insert(option.0.clone()) {
+                        fail .Invalid { reason: "question `${q.name}` has an empty or repeated label" }
+                    }
+                }
+            }
+            .Score { levels } => {
+                if levels.is_empty() { fail .Invalid { reason: "question `${q.name}` has no levels" } }
+            }
+            _ => {}
+        }
+    }
+    let images: Set<str> = Set.new()
+    for image in r.images {
+        if image.name.is_empty() || !images.insert(image.name.clone()) {
+            fail .Invalid { reason: "an image name is empty or repeated" }
+        }
+    }
+    let fields: Set<str> = Set.new()
+    for field in r.fields {
+        let name = field.0.clone()
+        let reserved = name == "model" || name == "state" || name == "questions" || (name == "assets" && !r.images.is_empty())
+        if reserved || name.is_empty() || !fields.insert(name.clone()) {
+            fail .Invalid { reason: "field `${name}` is reserved, empty or repeated" }
+        }
+    }
+}
+
+priv fn write_question(mut w: std.json.Writer, q: Question) fails { Error } {
+    w.key(q.name)
+    if q.kind is .Raw { json } {
+        let value = std.json.Value.parse(json) catch { std.json.Bad { .. } => fail .Invalid { reason: "question `${q.name}` is not valid JSON" } }
+        if !value.is_object() { fail .Invalid { reason: "question `${q.name}` is not a JSON object" } }
+        w.raw(json) catch { std.json.Bad { .. } => fail .Invalid { reason: "question `${q.name}` is not valid JSON" } }
+        return
+    }
+    w.begin_object()
+    w.field_str(
+        "type",
+        match q.kind {
+            .Noul { .. } => "noul",
+            .Choice { .. } => "choice",
+            .Score { .. } => "score",
+            .Box => "box",
+            .Raw { .. } => "",
+        },
+    )
+    if !q.instructions.is_empty() { w.field_str("instructions", q.instructions) }
+    match q.kind {
+        .Noul { criteria } => {
+            if !criteria.yes.is_empty() || !criteria.no.is_empty() {
+                w.key("criteria")
+                w.begin_object()
+                if !criteria.yes.is_empty() { w.field_str("true", criteria.yes) }
+                if !criteria.no.is_empty() { w.field_str("false", criteria.no) }
+                w.end_object()
+            }
+        }
+        .Choice { options } => {
+            w.key("criteria")
+            w.begin_object()
+            for option in options {
+                if option.1.is_empty() { w.field_null(option.0) } else { w.field_str(option.0, option.1) }
+            }
+            w.end_object()
+        }
+        .Score { levels } => {
+            w.key("criteria")
+            w.begin_array()
+            for level in levels {
+                w.str(level)
+            }
+            w.end_array()
+        }
+        _ => {}
+    }
+    w.end_object()
+}
