@@ -1,6 +1,5 @@
 <!-- readme:header:start -->
-[![System One: Typed probabilities from decision models.](docs/readme/system-one-light.webp)](docs/readme/system-one-light.webp#gh-light-mode-only)
-[![System One: Typed probabilities from decision models.](docs/readme/system-one-dark.webp)](docs/readme/system-one-dark.webp#gh-dark-mode-only)
+[![System One: Typed probabilities from decision models.](docs/readme/system-one.webp)](docs/readme/system-one.webp)
 <!-- readme:header:end -->
 
 # system-one
