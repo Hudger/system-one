@@ -1,7 +1,7 @@
 <!-- readme:header:start -->
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/system-one-dark.webp">
-  <img src="docs/readme/system-one-light.webp" alt="System One: Typed probabilities from decision models." width="1280">
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/Hudger/system-one/raw/HEAD/docs/readme/system-one-dark.webp">
+  <img src="https://github.com/Hudger/system-one/raw/HEAD/docs/readme/system-one-light.webp" alt="System One: Typed probabilities from decision models." width="1280">
 </picture>
 <!-- readme:header:end -->
 
