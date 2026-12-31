@@ -60,8 +60,7 @@ pub fn Client.decide(c: Client, request: Request) -> Reply needs { Transport } f
             Transport.pause(ms)
             continue(attempt + 1)
         }
-        let reply = try request.parse(response)
-        break redacted(move reply, c.key)?
+        break parse_with(request, response, c.key)?
     }
 }
 
@@ -73,23 +72,6 @@ priv fn wait_ms(response: Response, attempt: u64) -> Option<u64> {
         .Unreadable => return .None,
     }
     if ms <= MAX_PAUSE_MS { .Some(ms) } else { .None }
-}
-
-/// Removes the client key from messages that came from the endpoint.
-priv fn redacted(move reply: Result<Reply, Error>, key: str) -> Result<Reply, Error> {
-    match move reply {
-        .Ok(value) => .Ok(value),
-        .Err(e) => .Err(match move e {
-            .Status { status, message, retry_after_ms } => Error.Status { status, message: hide(message, key), retry_after_ms },
-            .BadReply { reason } => Error.BadReply { reason: hide(reason, key) },
-            other => other,
-        }),
-    }
-}
-
-priv fn hide(text: str, key: str) -> str {
-    if key.is_empty() || !text.contains(key) { return text.clone() }
-    std.text.replace(text, key, "[key]")
 }
 
 /// The probability that the answer to one yes/no question is yes.

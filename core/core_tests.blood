@@ -223,6 +223,11 @@ test "parse refuses requests that prepare would refuse, without trapping" {
     let response = ok(r#"{"answers":{"urgency":{"type":"score","score":0}}}"#)
     assert (try request.parse(response)) is .Err(.Invalid { .. })
     assert (try validate(request)) is .Err(.Invalid { .. })
+    let answer = ok(r#"{"answers":{"a":{"type":"noul","noul":0.5}}}"#)
+    assert (try Request.new("x").raw("a", "[1]").parse(answer)) is .Err(.Invalid { .. })
+    assert (try Request.new("x").raw("a", "{bad").parse(answer)) is .Err(.Invalid { .. })
+    assert (try Request.new("x").noul("a", "b").field("f", "{bad").parse(answer)) is .Err(.Invalid { .. })
+    assert (try Request.new("x").noul("a", "b").field("f", "null").parse(answer)) is .Ok(_)
 }
 
 test "inverted or degenerate boxes and malformed answer fields are rejected" {
@@ -270,6 +275,29 @@ test "the client key is removed from endpoint messages and control characters ar
     provide { Leaky(200, r#"{"model":"CANARY-key-7f3a","detail":"no answers for CANARY-key-7f3a"}"#) } {
         let failed = try client.decide(request)
         assert failed is .Err(.BadReply { reason }) && !reason.contains("CANARY") && reason.contains("[key]")
+    }
+    let escaped_key = Client { url: "https://example.com", model: "m", key: "CANARY\"KEY\\X" }
+    provide { Leaky(401, r#"{"authorization":"Bearer CANARY\"KEY\\X"}"#) } {
+        let failed = try escaped_key.decide(request)
+        assert failed is .Err(.Status { message: message, .. }) && !message.contains("CANARY")
+    }
+    provide { Leaky(401, r#"{"detail":{"authorization":"Bearer CANARY\"KEY\\X"}}"#) } {
+        let failed = try escaped_key.decide(request)
+        assert failed is .Err(.Status { message: message, .. }) && !message.contains("CANARY")
+    }
+    provide { Leaky(200, r#"{"authorization":"Bearer CANARY\"KEY\\X"}"#) } {
+        let failed = try escaped_key.decide(request)
+        assert failed is .Err(.BadReply { reason: reason }) && !reason.contains("CANARY")
+    }
+    let prefix = std.text.join(["x" for _ in 0..495], "")
+    provide { Leaky(401, "{\"error\":{\"message\":\"${prefix}CANARY-key-7f3a trailing\"}}") } {
+        let failed = try client.decide(request)
+        assert failed is .Err(.Status { message: message, .. }) && !message.contains("CANA")
+    }
+    let long = std.text.join(["z" for _ in 0..1_000], "")
+    provide { Leaky(200, "{\"answers\":{\"a\":{\"type\":\"\\u001b[31m${long}\"}}}") } {
+        let failed = try client.decide(request)
+        assert failed is .Err(.BadReply { reason: reason }) && !reason.contains("\u{1b}") && reason.len() < 200
     }
     let zero = Client { url: "https://example.com", model: "m", attempts: 0 }
     assert (try zero.prepare(request)) is .Err(.Invalid { .. })

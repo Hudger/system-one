@@ -9,8 +9,6 @@ const MAX_URL: u64 = 8_192
 const MAX_HEADERS: u64 = 64
 const MAX_HEADER_NAME: u64 = 256
 const MAX_HEADER_VALUE: u64 = 8_192
-/// Replaced by the path of the file that holds the request body.
-const BODY_MARK: str = "SYSTEM_ONE_BODY_PATH"
 
 /// Sends calls with the system `curl` (7.83 or newer) and its TLS roots. The key
 /// goes to curl on stdin, never in process arguments or files. The body goes in
@@ -18,15 +16,21 @@ const BODY_MARK: str = "SYSTEM_ONE_BODY_PATH"
 /// line limits. Proxies, redirects and curl configuration files are not used.
 pub layer Curl: system_one.Transport needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     fn send(call: system_one.Call) -> system_one.Response fails { system_one.Error } {
-        let input = config(call)?
+        validate_call(call)?
         let file = std.fs_ops.TempFile.create("system-one-") catch { std.sys.IoError { .. } => fail system_one.Error.Transport { reason: "could not create a temporary request file" } }
         let written = try file.write_all(std.bytes.of_str(call.body))
         if written is .Err(_) {
             std.fs_ops.TempFile.remove(move file)
             fail system_one.Error.Transport { reason: "could not write the temporary request file" }
         }
-        let complete = std.text.replace(input, BODY_MARK, escaped_path(file.path()))
-        let outcome = try run(complete, call.timeout_ms)
+        let input = match try config(call, file.path()) {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.fs_ops.TempFile.remove(move file)
+                fail e
+            }
+        }
+        let outcome = try run(input, call.timeout_ms)
         std.fs_ops.TempFile.remove(move file)
         read_output(outcome?)?
     }
@@ -36,33 +40,35 @@ pub layer Curl: system_one.Transport needs { std.sys.Process, std.sys.Clock, std
     }
 }
 
-/// Escapes a path for a quoted curl configuration value. Temporary paths are
-/// plain; this only keeps an unusual temporary directory from breaking out.
-priv fn escaped_path(path: str) -> str {
-    let out = std.bytes.Bytes.new()
-    escape(mut out, path)
-    out.to_str() catch { std.Malformed { .. } => path.clone() }
-}
-
-/// The curl configuration for one call. The body is a file reference, so every
-/// line stays far below curl's 100 KiB limit, including on curl 7.83 to 8.1.
-priv fn config(call: system_one.Call) -> str fails { system_one.Error } {
+/// Checks everything that could be wrong with a call before a temporary file is
+/// created.
+priv fn validate_call(call: system_one.Call) fails { system_one.Error } {
     if call.body.len() > MAX_BYTES { fail system_one.Error.Invalid { reason: "request is over 8 MiB, this transport's limit" } }
     if call.timeout_ms == 0 { fail system_one.Error.Invalid { reason: "timeout_ms is zero" } }
     if call.url.len() > MAX_URL { fail system_one.Error.Invalid { reason: "url is over $MAX_URL bytes" } }
     if call.headers.len() > MAX_HEADERS { fail system_one.Error.Invalid { reason: "too many headers" } }
-    let out = std.bytes.Bytes.new()
-    out.push_str("silent\ngloboff\nnoproxy = \"*\"\nproto = \"=http,https\"\n")
-    option(mut out, "request", "POST")
-    option(mut out, "url", single_line(call.url, "url")?)
-    option(mut out, "max-time", seconds(call.timeout_ms))
-    option(mut out, "write-out", "\\n%header{retry-after}\\n%{http_code}")
-    option(mut out, "data-binary", "@${BODY_MARK}")
+    single_line(call.url, "url")?
     for header in call.headers {
         if header.name.len() > MAX_HEADER_NAME || header.value.len() > MAX_HEADER_VALUE || !token(header.name) {
             fail system_one.Error.Invalid { reason: "header name or value is malformed or too long" }
         }
-        option(mut out, "header", "${header.name}: ${single_line(header.value, "header value")?}")
+        single_line(header.value, "header value")?
+    }
+}
+
+/// The curl configuration for one call with this body file. The path is
+/// written as the `data-binary` value directly; no placeholder text is
+/// substituted, so URL, header and key text are never rewritten.
+priv fn config(call: system_one.Call, body_path: str) -> str fails { system_one.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("silent\ngloboff\nnoproxy = \"*\"\nproto = \"=http,https\"\n")
+    option(mut out, "request", "POST")
+    option(mut out, "url", call.url)
+    option(mut out, "max-time", seconds(call.timeout_ms))
+    option(mut out, "write-out", "\\n%header{retry-after}\\n%{http_code}")
+    option(mut out, "data-binary", "@${body_path}")
+    for header in call.headers {
+        option(mut out, "header", "${header.name}: ${header.value}")
     }
     out.to_str() catch { std.Malformed { .. } => fail system_one.Error.Invalid { reason: "request is not valid UTF-8" } }
 }

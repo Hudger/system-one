@@ -148,6 +148,10 @@ pub fn validate(r: Request) fails { Error } {
             .Score { levels } => {
                 if levels.is_empty() { fail .Invalid { reason: "question `${q.name}` has no levels" } }
             }
+            .Raw { json } => {
+                let value = std.json.Value.parse(json) catch { std.json.Bad { .. } => fail .Invalid { reason: "question `${q.name}` is not valid JSON" } }
+                if !value.is_object() { fail .Invalid { reason: "question `${q.name}` is not a JSON object" } }
+            }
             _ => {}
         }
     }
@@ -164,6 +168,7 @@ pub fn validate(r: Request) fails { Error } {
         if reserved || name.is_empty() || !fields.insert(name.clone()) {
             fail .Invalid { reason: "field `${name}` is reserved, empty or repeated" }
         }
+        let .Ok(_) = try std.json.Value.parse(field.1) else { fail .Invalid { reason: "field `${name}` is not valid JSON" } }
     }
 }
 

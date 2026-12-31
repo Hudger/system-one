@@ -107,6 +107,18 @@ test('does not retry when Retry-After is an HTTP date', async () => {
   assert.equal(server.hits.length, 1)
 })
 
+test('sends URL, header and key text that looks like an internal marker unchanged', async () => {
+  const server = await serve(response => reply(response, 200, answers))
+  const url = server.url.replace('/v1/systemone', '/v1/SYSTEM_ONE_BODY_PATH')
+  const result = await run({ SYSTEM_ONE_URL: url, SYSTEM_ONE_KEY: 'SYSTEM_ONE_BODY_PATH' }, ['x'])
+  await server.close()
+
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(server.hits[0].path, '/v1/SYSTEM_ONE_BODY_PATH')
+  assert.equal(server.hits[0].headers.authorization, 'Bearer SYSTEM_ONE_BODY_PATH')
+  assert.equal(JSON.parse(server.hits[0].body).state.message, 'x')
+})
+
 test('keeps the key out of every process argument', { skip: process.platform !== 'linux' }, async () => {
   const key = 'argv-canary-8c1f'
   let exposed = null
