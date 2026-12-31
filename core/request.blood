@@ -73,8 +73,9 @@ pub fn Request.box(move r: Request, name: str, instructions: str) -> Request {
     r
 }
 
-/// Attaches an image as an `assets` entry. The state or a question must mention
-/// `name`. TypeSafe and OpenRouter read this shape; see the README for others.
+/// Attaches an image as an `assets` entry, which TypeSafe and OpenRouter read.
+/// The image goes where its name is, so make the state a list with `name` as
+/// its own item: Liquid doesn't see it anywhere else.
 pub fn Request.image(move r: Request, name: str, format: ImageFormat, bytes: [u8]) -> Request {
     r.images.push(Image { name: name.clone(), format, base64: std.enc.base64_str(bytes, .Standard) })
     r
@@ -126,7 +127,9 @@ priv fn encode_request(r: Request, model: str) -> str fails { Error } {
     w.finish()
 }
 
-priv fn validate(r: Request) fails { Error } {
+/// Checks that the request can be sent: questions are named and unique, choices
+/// have unique labels and scores have levels. [[system_one.Request.parse]] calls it too.
+pub fn validate(r: Request) fails { Error } {
     if r.questions.is_empty() { fail .Invalid { reason: "no questions" } }
     let names: Set<str> = Set.new()
     for q in r.questions {
@@ -145,6 +148,10 @@ priv fn validate(r: Request) fails { Error } {
             .Score { levels } => {
                 if levels.is_empty() { fail .Invalid { reason: "question `${q.name}` has no levels" } }
             }
+            .Raw { json } => {
+                let value = std.json.Value.parse(json) catch { std.json.Bad { .. } => fail .Invalid { reason: "question `${q.name}` is not valid JSON" } }
+                if !value.is_object() { fail .Invalid { reason: "question `${q.name}` is not a JSON object" } }
+            }
             _ => {}
         }
     }
@@ -161,6 +168,7 @@ priv fn validate(r: Request) fails { Error } {
         if reserved || name.is_empty() || !fields.insert(name.clone()) {
             fail .Invalid { reason: "field `${name}` is reserved, empty or repeated" }
         }
+        let .Ok(_) = try std.json.Value.parse(field.1) else { fail .Invalid { reason: "field `${name}` is not valid JSON" } }
     }
 }
 

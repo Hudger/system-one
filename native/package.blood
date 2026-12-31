@@ -1,0 +1,5 @@
+Package {
+    name: "system_one.native"
+    caps: [.Process, .Clock, .Fs, .Env]
+    deps: [Dep { name: "system_one" }]
+}

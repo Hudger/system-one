@@ -153,6 +153,7 @@ test "error statuses keep the endpoint's explanation in every shape" {
         r#"{"error":{"message":"bad key","code":401}}"#,
         r#"{"error":"bad key"}"#,
         r#"{"detail":"bad key"}"#,
+        r#"{"detail":{"error_type":"authentication_error","message":"bad key"}}"#,
         r#"{"message":"bad key"}"#,
         "bad key",
     ]
@@ -169,7 +170,7 @@ test "error statuses keep the endpoint's explanation in every shape" {
 
 /// Answers each attempt with the next status, repeating the last one. The reply
 /// body reports the pauses so far, which makes the backoff observable.
-priv layer Script(statuses: view Vec<u64>, retry_after: Option<u64>): Transport {
+priv layer Script(statuses: view Vec<u64>, retry_after: RetryAfter): Transport {
     let sent: std.cell.Cell<u64> = std.cell.Cell.new(0)
     let paused: std.cell.Cell<u64> = std.cell.Cell.new(0)
 
@@ -183,7 +184,7 @@ priv layer Script(statuses: view Vec<u64>, retry_after: Option<u64>): Transport 
         } else {
             "attempt ${n + 1} paused ${paused.get()}"
         }
-        Response { status, body, retry_after_ms: retry_after }
+        Response { status, body, retry_after }
     }
 
     fn pause(ms: u64) { paused.set(paused.get() + ms) }
@@ -192,29 +193,119 @@ priv layer Script(statuses: view Vec<u64>, retry_after: Option<u64>): Transport 
 test "only refusals to process are retried, with backoff" {
     let request = Request.new("x").noul("a", "b")
     let busy: Vec<u64> = [429, 503, 200]
-    provide { Script(busy, .None) } {
+    provide { Script(busy, .Unset) } {
         assert jev().decide(request)?.model == "sent 3 paused 750"
     }
     let always: Vec<u64> = [529]
-    provide { Script(always, .Some(20)) } {
+    provide { Script(always, .DelayMs(20)) } {
         let failed = try jev().decide(request)
         assert failed is .Err(.Status { status: 529, message, .. }) && message == "attempt 3 paused 40"
     }
     let rejected: Vec<u64> = [500, 200]
-    provide { Script(rejected, .None) } {
+    provide { Script(rejected, .Unset) } {
         let failed = try jev().decide(request)
         assert failed is .Err(.Status { status: 500, message, .. }) && message == "attempt 1 paused 0"
     }
     let patient: Vec<u64> = [429, 200]
-    provide { Script(patient, .Some(60_000)) } {
+    provide { Script(patient, .DelayMs(60_000)) } {
         let failed = try jev().decide(request)
         assert failed is .Err(.Status { status: 429, retry_after_ms: .Some(60_000), .. })
     }
+    let dated: Vec<u64> = [429, 200]
+    provide { Script(dated, .Unreadable) } {
+        let failed = try jev().decide(request)
+        assert failed is .Err(.Status { status: 429, message, retry_after_ms: .None, .. }) && message == "attempt 1 paused 0"
+    }
+}
+
+test "parse refuses requests that prepare would refuse, without trapping" {
+    let request = Request.new("x").score("urgency", "?", [])
+    let response = ok(r#"{"answers":{"urgency":{"type":"score","score":0}}}"#)
+    assert (try request.parse(response)) is .Err(.Invalid { .. })
+    assert (try validate(request)) is .Err(.Invalid { .. })
+    let answer = ok(r#"{"answers":{"a":{"type":"noul","noul":0.5}}}"#)
+    assert (try Request.new("x").raw("a", "[1]").parse(answer)) is .Err(.Invalid { .. })
+    assert (try Request.new("x").raw("a", "{bad").parse(answer)) is .Err(.Invalid { .. })
+    assert (try Request.new("x").noul("a", "b").field("f", "{bad").parse(answer)) is .Err(.Invalid { .. })
+    assert (try Request.new("x").noul("a", "b").field("f", "null").parse(answer)) is .Ok(_)
+}
+
+test "inverted or degenerate boxes and malformed answer fields are rejected" {
+    let request = Request.new("x").box("leaf", "leaf").noul("q", "q")
+    let bad_boxes = [
+        r#"{"type":"box","box":{"top":0.9,"bottom":0.1,"left":0.2,"right":0.8}}"#,
+        r#"{"type":"box","box":{"top":0.2,"bottom":0.8,"left":0.8,"right":0.2}}"#,
+        r#"{"type":"box","box":{"top":0.5,"bottom":0.5,"left":0.2,"right":0.8}}"#,
+        r#"{"type":"box","box":{"top":0.2,"bottom":0.8,"left":0.5,"right":0.5}}"#,
+        r#"{"type":"box","found":"yes","box":{"top":0.2,"bottom":0.8,"left":0.2,"right":0.8}}"#,
+    ]
+    let decoded: Vec<str> = []
+    for item in bad_boxes { decoded.push("{\"answers\":{\"leaf\":${item}}}") }
+    for body in decoded {
+        assert (try request.parse(ok(body))) is .Err(.BadReply { .. })
+    }
+    let choice = Request.new("x").choice("team", "?", [("a", "A"), ("b", "B")]).score("urgency", "?", ["low", "high"])
+    let bad_fields = [
+        r#"{"answers":{"team":{"type":"choice","choice":"a","probabilities":"bad"}}}"#,
+        r#"{"answers":{"team":{"type":"choice","choice":"a","probabilities":[1]}}}"#,
+        r#"{"answers":{"team":{"type":"choice","choice":"a","confidence":"high"}}}"#,
+        r#"{"answers":{"urgency":{"type":"score","score":1,"probabilities":[]}}}"#,
+        r#"{"answers":{"urgency":{"type":"score","score":1,"probabilities":3}}}"#,
+    ]
+    for body in bad_fields {
+        assert (try choice.parse(ok(body))) is .Err(.BadReply { .. })
+    }
+    let nulled = choice.parse(ok(r#"{"answers":{"team":{"type":"choice","choice":"a","probabilities":null,"confidence":null},"urgency":{"type":"score","score":1,"probabilities":null}}}"#))?
+    assert nulled.choice("team")?.probabilities.is_empty()
+    assert nulled.score("urgency")?.probabilities.is_empty()
+}
+
+priv layer Leaky(status: u64, body: str): Transport {
+    fn send(_call: Call) -> Response { Response { status, body: body.clone() } }
+    fn pause(_ms: u64) {}
+}
+
+test "the client key is removed from endpoint messages and control characters are cleaned" {
+    let request = Request.new("x").noul("a", "b")
+    let client = Client { url: "https://example.com", model: "m", key: "CANARY-key-7f3a" }
+    provide { Leaky(401, r#"{"error":{"message":"bad key CANARY-key-7f3a\n\u001b[31m"}}"#) } {
+        let failed = try client.decide(request)
+        assert failed is .Err(.Status { status: 401, message: message, .. }) && !message.contains("CANARY") && message.contains("[key]") && !message.contains("\u{1b}")
+    }
+    provide { Leaky(200, r#"{"model":"CANARY-key-7f3a","detail":"no answers for CANARY-key-7f3a"}"#) } {
+        let failed = try client.decide(request)
+        assert failed is .Err(.BadReply { reason }) && !reason.contains("CANARY") && reason.contains("[key]")
+    }
+    let escaped_key = Client { url: "https://example.com", model: "m", key: "CANARY\"KEY\\X" }
+    provide { Leaky(401, r#"{"authorization":"Bearer CANARY\"KEY\\X"}"#) } {
+        let failed = try escaped_key.decide(request)
+        assert failed is .Err(.Status { message: message, .. }) && !message.contains("CANARY")
+    }
+    provide { Leaky(401, r#"{"detail":{"authorization":"Bearer CANARY\"KEY\\X"}}"#) } {
+        let failed = try escaped_key.decide(request)
+        assert failed is .Err(.Status { message: message, .. }) && !message.contains("CANARY")
+    }
+    provide { Leaky(200, r#"{"authorization":"Bearer CANARY\"KEY\\X"}"#) } {
+        let failed = try escaped_key.decide(request)
+        assert failed is .Err(.BadReply { reason: reason }) && !reason.contains("CANARY")
+    }
+    let prefix = std.text.join(["x" for _ in 0..495], "")
+    provide { Leaky(401, "{\"error\":{\"message\":\"${prefix}CANARY-key-7f3a trailing\"}}") } {
+        let failed = try client.decide(request)
+        assert failed is .Err(.Status { message: message, .. }) && !message.contains("CANA")
+    }
+    let long = std.text.join(["z" for _ in 0..1_000], "")
+    provide { Leaky(200, "{\"answers\":{\"a\":{\"type\":\"\\u001b[31m${long}\"}}}") } {
+        let failed = try client.decide(request)
+        assert failed is .Err(.BadReply { reason: reason }) && !reason.contains("\u{1b}") && reason.len() < 200
+    }
+    let zero = Client { url: "https://example.com", model: "m", attempts: 0 }
+    assert (try zero.prepare(request)) is .Err(.Invalid { .. })
 }
 
 test "one-question shortcuts" {
     let fine: Vec<u64> = [200]
-    provide { Script(fine, .None) } {
+    provide { Script(fine, .Unset) } {
         assert jev().noul("state", "Is it?")? == 0.1
     }
 }

@@ -16,12 +16,22 @@ pub struct Call {
     pub timeout_ms: u64
 }
 
+/// What the endpoint said about waiting before trying again.
+@derive(Copy, std.Eq, std.Show)
+pub enum RetryAfter {
+    /// No `Retry-After` header.
+    Unset
+    /// A delay in milliseconds, capped at one day.
+    DelayMs(u64)
+    /// The header was there but not a delay this transport understood.
+    Unreadable
+}
+
 /// What came back, whatever the status.
 pub struct Response {
     pub status: u64
     pub body: str
-    /// The `Retry-After` header, if it named a delay.
-    pub retry_after_ms: Option<u64> = .None
+    pub retry_after: RetryAfter = .Unset
 }
 
 /// How a call reaches the endpoint. `system_one.native.Curl` is the native layer.

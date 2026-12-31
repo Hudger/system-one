@@ -3,22 +3,26 @@ namespace system_one
 /// Reads the response to this request. Every answer is checked against its
 /// question before you can see it. Only needed after [[system_one.Client.prepare]].
 pub fn Request.parse(r: Request, response: Response) -> Reply fails { Error } {
+    parse_with(r, response, "")?
+}
+
+/// `Client.decide` passes its key here so endpoint text is redacted before it is
+/// cleaned and shortened.
+priv fn parse_with(r: Request, response: Response, key: str) -> Reply fails { Error } {
+    validate(r)?
     if response.status < 200 || response.status >= 300 {
-        fail .Status {
-            status: response.status,
-            message: error_message(response.body),
-            retry_after_ms: response.retry_after_ms,
-        }
+        let retry_after_ms: Option<u64> = if response.retry_after is .DelayMs(ms) { .Some(ms) } else { .None }
+        fail .Status { status: response.status, message: error_message(response.body, key), retry_after_ms }
     }
     let root = std.json.Value.parse(response.body) catch { std.json.Bad { .. } => fail .BadReply { reason: "body is not JSON" } }
     let .Some(answers) = root.get_view("answers") else {
-        fail .BadReply { reason: "no `answers`: ${error_message(response.body)}" }
+        fail .BadReply { reason: "no `answers`: ${error_message(response.body, key)}" }
     }
     if !answers.is_object() { fail .BadReply { reason: "`answers` is not an object" } }
     let entries: Vec<Entry> = []
     for q in r.questions {
         if answers.get_view(q.name) is .Some(value) {
-            let answer = parse_answer(q, value)?
+            let answer = parse_answer(q, value, key)?
             entries.push(Entry { name: q.name.clone(), answer, json: value.encode() })
         }
     }
@@ -35,7 +39,7 @@ priv fn bad(q: Question, problem: str) -> Error {
     .BadReply { reason: "question `${q.name}`: ${problem}" }
 }
 
-priv fn parse_answer(q: Question, value: std.json.Value) -> Answer fails { Error } {
+priv fn parse_answer(q: Question, value: std.json.Value, key: str) -> Answer fails { Error } {
     let .Some(kind) = text_field(value, "type") else { fail bad(q, "answer has no `type`") }
     if kind == "refusal" { return .Refused }
     let expected: str = match q.kind {
@@ -45,7 +49,7 @@ priv fn parse_answer(q: Question, value: std.json.Value) -> Answer fails { Error
         .Box => "box",
         .Raw { .. } => "",
     }
-    if !expected.is_empty() && kind != expected { fail bad(q, "asked for ${expected}, got ${kind}") }
+    if !expected.is_empty() && kind != expected { fail bad(q, "asked for ${expected}, got ${clean_text(kind, key, 80)}") }
     match kind {
         "noul" => .Noul(required_unit(q, value, "noul")?),
         "choice" => parse_choice(q, value)?,
@@ -63,11 +67,14 @@ priv fn parse_choice(q: Question, value: std.json.Value) -> Answer fails { Error
     }
     if !known_label(q, choice) { fail bad(q, "picked an option that wasn't offered") }
     let probabilities: Vec<(str, f64)> = []
-    if value.get_view("probabilities") is .Some(.Object { keys, values }) {
-        for i in 0..keys.len() {
-            if !known_label(q, keys[i]) { fail bad(q, "has a probability for an option that wasn't offered") }
-            let .Some(p) = unit(values[i]) else { fail bad(q, "probability outside 0 to 1") }
-            probabilities.push((keys[i].clone(), p))
+    if value.get_view("probabilities") is .Some(field) {
+        if !field.is_null() {
+            let .Object { keys, values } = field else { fail bad(q, "`probabilities` is not an object") }
+            for i in 0..keys.len() {
+                if !known_label(q, keys[i]) { fail bad(q, "has a probability for an option that wasn't offered") }
+                let .Some(p) = unit(values[i]) else { fail bad(q, "probability outside 0 to 1") }
+                probabilities.push((keys[i].clone(), p))
+            }
         }
     }
     .Choice(Choice { choice, probabilities, confidence: optional_unit(q, value, "confidence")? })
@@ -88,30 +95,35 @@ priv fn parse_score(q: Question, value: std.json.Value) -> Answer fails { Error 
     }
     let .Some(score) = number_field(value, "score") else { fail bad(q, "no `score`") }
     if !(score >= 0.0) { fail bad(q, "score below 0") }
-    if levels is .Some(n) && !(score <= (n - 1).to_f64() + 0.000001) { fail bad(q, "score above the top level") }
+    if levels is .Some(n) {
+        if n == 0 { fail bad(q, "has no levels") }
+        if !(score <= (n - 1).to_f64() + 0.000001) { fail bad(q, "score above the top level") }
+    }
     let probabilities: Vec<(u64, f64)> = []
-    if value.get_view("probabilities") is .Some(.Object { keys, values }) {
-        for i in 0..keys.len() {
-            let level = std.num.parse_u64(keys[i]) catch { _ => fail bad(q, "probability key is not a level") }
-            if levels is .Some(n) && level >= n { fail bad(q, "has a probability for a level that doesn't exist") }
-            let .Some(p) = unit(values[i]) else { fail bad(q, "probability outside 0 to 1") }
-            probabilities.push((level, p))
+    if value.get_view("probabilities") is .Some(field) {
+        if !field.is_null() {
+            let .Object { keys, values } = field else { fail bad(q, "`probabilities` is not an object") }
+            for i in 0..keys.len() {
+                let level = std.num.parse_u64(keys[i]) catch { _ => fail bad(q, "probability key is not a level") }
+                if levels is .Some(n) && level >= n { fail bad(q, "has a probability for a level that doesn't exist") }
+                let .Some(p) = unit(values[i]) else { fail bad(q, "probability outside 0 to 1") }
+                probabilities.push((level, p))
+            }
         }
     }
     .Score(Score { score, probabilities, confidence: optional_unit(q, value, "confidence")? })
 }
 
 priv fn parse_box(q: Question, value: std.json.Value) -> Answer fails { Error } {
+    if value.get_view("found") is .Some(found) && !found.is_bool() { fail bad(q, "`found` is not true or false") }
     if value.get_view("found") is .Some(.Bool { value: false }) { return .Box(.None) }
     let .Some(edges) = value.get_view("box") else { fail bad(q, "no `box`") }
-    let area = Area {
-        top: required_unit(q, edges, "top")?,
-        bottom: required_unit(q, edges, "bottom")?,
-        left: required_unit(q, edges, "left")?,
-        right: required_unit(q, edges, "right")?,
-        confidence: optional_unit(q, value, "confidence")?,
-    }
-    .Box(.Some(area))
+    let top = required_unit(q, edges, "top")?
+    let bottom = required_unit(q, edges, "bottom")?
+    let left = required_unit(q, edges, "left")?
+    let right = required_unit(q, edges, "right")?
+    if !(top < bottom && left < right) { fail bad(q, "box edges are not in order") }
+    .Box(.Some(Area { top, bottom, left, right, confidence: optional_unit(q, value, "confidence")? }))
 }
 
 priv fn parse_usage(root: std.json.Value) -> Option<Usage> {
@@ -153,11 +165,45 @@ priv fn optional_unit(q: Question, value: std.json.Value, key: str) -> Option<f6
 }
 
 /// The useful part of an error body, across the shapes these APIs use.
-priv fn error_message(body: str) -> str {
-    let text = described(body) ?? body.trim()
+priv fn error_message(body: str, key: str) -> str {
+    let text = (described(body) ?? normalized(body)).trim()
     if text.is_empty() { return "(empty body)" }
-    if text.len() <= 500 { return text }
-    "${text[0..text.floor_char_boundary(500)]}..."
+    clean_text(text, key, 500)
+}
+
+/// JSON text as written, with escapes normalized; other text unchanged.
+priv fn normalized(body: str) -> str {
+    let root = std.json.Value.parse(body) catch { std.json.Bad { .. } => return body.clone() }
+    root.encode()
+}
+
+/// Removes the key, raw or JSON-escaped, replaces control characters with
+/// spaces, then shortens to `limit` bytes. Redaction comes first, so shortening
+/// can't leave a piece of the key behind.
+priv fn clean_text(text: str, key: str, limit: u64) -> str {
+    let safe = redact(text, key)
+    let out = std.bytes.Bytes.with_capacity(safe.len())
+    for i in 0..safe.len() {
+        let b = safe.byte(i)
+        out.push_byte(if b < 32 || b == 127 { ' ' } else { b })
+    }
+    let cleaned = out.to_str() catch { std.Malformed { .. } => safe.clone() }
+    if cleaned.len() <= limit { return cleaned }
+    "${cleaned[0..cleaned.floor_char_boundary(limit)]}..."
+}
+
+priv fn redact(text: str, key: str) -> str {
+    let hidden = hide_raw(text, key)
+    let escaped = std.json.encode(key)
+    if key.is_empty() || escaped.len() < 2 { return hidden }
+    let escaped = escaped[1..escaped.len() - 1].clone()
+    if escaped == key { return hidden }
+    hide_raw(hidden, escaped)
+}
+
+priv fn hide_raw(text: str, key: str) -> str {
+    if key.is_empty() || !text.contains(key) { return text.clone() }
+    std.text.replace(text, key, "[key]")
 }
 
 priv fn described(body: str) -> Option<str> {
@@ -167,6 +213,7 @@ priv fn described(body: str) -> Option<str> {
         if text_field(error, "message") is .Some(message) { return .Some(message) }
     }
     if root.get_view("detail") is .Some(detail) {
+        if text_field(detail, "message") is .Some(message) { return .Some(message) }
         return .Some(detail.as_str() ?? detail.encode())
     }
     text_field(root, "message")

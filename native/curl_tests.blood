@@ -1,0 +1,80 @@
+namespace system_one.native
+
+priv fn output(text: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    bytes
+}
+
+test "curl output splits into body, delay and status" {
+    let response = read_output(output("{\n\"a\": 1\n}\n7\n429"))?
+    assert response.status == 429 && response.body == "{\n\"a\": 1\n}"
+    assert response.retry_after == .DelayMs(7000)
+    let absent = read_output(output("\n\n503"))?
+    assert absent.body == "" && absent.retry_after == .Unset
+    let date = read_output(output("\nWed, 21 Oct 2026 07:28:00 GMT\n429"))?
+    assert date.retry_after == .Unreadable
+    let huge = read_output(output("\n999999999999999999999999\n429"))?
+    assert huge.retry_after == .Unreadable
+    let capped = read_output(output("\n86401\n429"))?
+    assert capped.retry_after == .DelayMs(86_400_000)
+    assert read_output(output("ok\n\n200"))?.body == "ok"
+    assert (try read_output(output("200"))) is .Err(.Transport { .. })
+}
+
+test "a body at the limit passes; a larger one doesn't" {
+    let big = std.bytes.Bytes.new()
+    for _ in 0..(MAX_BYTES + 10) { big.push_byte('x') }
+    big.push_str("\n\n200")
+    assert (try read_output(big)) is .Err(.BadReply { .. })
+    let edge = std.bytes.Bytes.new()
+    for _ in 0..MAX_BYTES { edge.push_byte('x') }
+    edge.push_str("\n\n200")
+    assert read_output(edge)?.body.len() == MAX_BYTES
+}
+
+test "the configuration names the body file and validates calls" {
+    let call = system_one.Call {
+        url: "https://example.com/v1/systemone",
+        headers: [system_one.Header { name: "Authorization", value: "Bearer a\"b\\c" }],
+        body: "{\"a\":\n1}",
+        timeout_ms: 1_050,
+    }
+    validate_call(call)?
+    let text = config(call, "/tmp/body")?
+    assert text.contains("header = \"Authorization: Bearer a\\\"b\\\\c\"")
+    assert text.contains("data-binary = \"@/tmp/body\"")
+    assert !text.contains("\"a\"")
+    assert text.contains("max-time = \"1.050\"")
+    for line in text.lines() {
+        assert line.len() < 100_000
+    }
+    let quoted = config(call, "/tmp/a\"b\\c\nd")?
+    assert quoted.contains("data-binary = \"@/tmp/a\\\"b\\\\c\\nd\"")
+    let marked = system_one.Call {
+        url: "https://example.com/SYSTEM_ONE_BODY_PATH?x=SYSTEM_ONE_BODY_PATH",
+        headers: [system_one.Header { name: "X-Note", value: "SYSTEM_ONE_BODY_PATH" }],
+        body: "",
+        timeout_ms: 1,
+    }
+    validate_call(marked)?
+    let kept = config(marked, "/tmp/realbody")?
+    assert kept.contains("url = \"https://example.com/SYSTEM_ONE_BODY_PATH?x=SYSTEM_ONE_BODY_PATH\"")
+    assert kept.contains("header = \"X-Note: SYSTEM_ONE_BODY_PATH\"")
+    assert kept.contains("data-binary = \"@/tmp/realbody\"")
+    let split = system_one.Call { url: "https://example.com\noutput = \"x\"", headers: [], body: "", timeout_ms: 1 }
+    assert (try validate_call(split)) is .Err(.Invalid { .. })
+    let atfile = system_one.Call { url: "https://example.com", headers: [system_one.Header { name: "@file", value: "v" }], body: "", timeout_ms: 1 }
+    assert (try validate_call(atfile)) is .Err(.Invalid { .. })
+    let extra = system_one.Call { url: "https://example.com", headers: [system_one.Header { name: "X-A: b", value: "v" }], body: "", timeout_ms: 1 }
+    assert (try validate_call(extra)) is .Err(.Invalid { .. })
+    let huge = system_one.Call { url: "https://example.com", headers: [system_one.Header { name: "X-A", value: std.text.join(["x" for _ in 0..8_200], "") }], body: "", timeout_ms: 1 }
+    assert (try validate_call(huge)) is .Err(.Invalid { .. })
+    let zero = system_one.Call { url: "https://example.com", headers: [], body: "", timeout_ms: 0 }
+    assert (try validate_call(zero)) is .Err(.Invalid { .. })
+    let chunk = std.text.join(["x" for _ in 0..1024], "")
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..8_193 { bytes.push_str(chunk) }
+    let big_body = system_one.Call { url: "https://example.com", headers: [], body: bytes.to_str()?, timeout_ms: 1 }
+    assert (try validate_call(big_body)) is .Err(.Invalid { .. })
+}
